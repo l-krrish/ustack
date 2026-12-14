@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/ustack-wire", "crates/ustack"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+authors = ["Krrish Lala"]
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+libc = "0.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
