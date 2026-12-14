@@ -8,11 +8,11 @@ use core::net::Ipv4Addr;
 
 /// Accumulate `data` into a running (unfolded) 32-bit sum.
 pub fn accumulate(mut acc: u32, data: &[u8]) -> u32 {
-    let mut chunks = data.chunks_exact(2);
-    for c in &mut chunks {
-        acc = acc.wrapping_add(u16::from_be_bytes([c[0], c[1]]) as u32);
+    let (words, rest) = data.as_chunks::<2>();
+    for w in words {
+        acc = acc.wrapping_add(u16::from_be_bytes(*w) as u32);
     }
-    if let [last] = chunks.remainder() {
+    if let [last] = rest {
         // Odd length: pad with a zero byte on the right.
         acc = acc.wrapping_add((*last as u32) << 8);
     }
