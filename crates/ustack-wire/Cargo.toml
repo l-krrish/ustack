@@ -1,0 +1,9 @@
+[package]
+name = "ustack-wire"
+version = "0.1.0"
+description = "Zero-copy parsing and emission of Ethernet/ARP/IPv4/ICMP/TCP wire formats"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]

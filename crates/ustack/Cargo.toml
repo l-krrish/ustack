@@ -1,0 +1,16 @@
+[package]
+name = "ustack"
+version = "0.1.0"
+description = "An async userspace TCP/IP stack on Linux TAP devices"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+ustack-wire = { path = "../ustack-wire" }
+tokio.workspace = true
+libc.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
