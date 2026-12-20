@@ -34,8 +34,9 @@ Device                   Tap (now) · AF_XDP / io_uring (stretch)
 
 - [x] **M0: Workspace + wire formats.** Ethernet, ARP, IPv4, ICMP, TCP (options, SeqNum
       serial arithmetic), RFC 1071 checksums. Async TAP device, ARP cache.
-- [ ] **M1: Link/network layer.** `iface.rs` sans-IO core + async driver.
+- [x] **M1: Link/network layer.** `iface.rs` sans-IO core + async driver.
       Done when `ping 10.0.0.2` works and `nc 10.0.0.2 80` gets *connection refused*.
+      ✅ Verified against the Linux kernel: ~0.2 ms ping RTT, RST, ICMP port unreachable.
 - [ ] **M2: TCP state machine.** TCB, all 11 states, RFC 6528 ISNs, RFC 9293 §3.10.7
       segment-acceptability checks, RST handling; passive open, then active open.
       Done when `nc` connects and closes cleanly and every transition has a test.
@@ -59,7 +60,7 @@ Device                   Tap (now) · AF_XDP / io_uring (stretch)
 
 ---
 
-## M1 spec (next up)
+## M1 spec (done)
 
 Add `crates/ustack/src/iface.rs`:
 
