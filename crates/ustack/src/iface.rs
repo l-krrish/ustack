@@ -20,6 +20,9 @@ use ustack_wire::tcp::{Flags, SeqNum, TcpRepr};
 
 use crate::arp_cache::{ArpCache, Resolve};
 
+mod sockets;
+pub use sockets::{SocketHandle, TcpError};
+
 /// Static configuration of the interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
@@ -27,6 +30,29 @@ pub struct Config {
     pub ip: Ipv4Addr,
     pub prefix_len: u8,
     pub gateway: Option<Ipv4Addr>,
+}
+
+impl Config {
+    /// Build a config from `"10.0.0.2/24"`, with a stable locally
+    /// administered MAC derived from the address (`02:00:` + the 4 octets).
+    pub fn from_cidr(cidr: &str, gateway: Option<Ipv4Addr>) -> Result<Config, String> {
+        let (ip, prefix) = cidr
+            .split_once('/')
+            .ok_or_else(|| format!("{cidr:?}: expected CIDR form like 10.0.0.2/24"))?;
+        let ip: Ipv4Addr = ip.parse().map_err(|e| format!("{ip:?}: {e}"))?;
+        let prefix_len: u8 = prefix
+            .parse()
+            .ok()
+            .filter(|p| *p <= 32)
+            .ok_or_else(|| format!("{prefix:?}: prefix must be 0..=32"))?;
+        let o = ip.octets();
+        Ok(Config {
+            mac: MacAddr([0x02, 0x00, o[0], o[1], o[2], o[3]]),
+            ip,
+            prefix_len,
+            gateway,
+        })
+    }
 }
 
 /// Counters for everything the interface does, including every drop reason.
@@ -46,6 +72,10 @@ pub struct Stats {
     pub icmp_echo_replies: u64,
     pub icmp_unreachable_sent: u64,
     pub tcp_rst_sent: u64,
+    /// Connections that completed the three-way handshake (either direction).
+    pub tcp_conns_established: u64,
+    /// SYNs dropped because the listener's backlog was full.
+    pub tcp_syn_dropped: u64,
     /// Destination off-link and no gateway configured.
     pub tx_no_route: u64,
     pub arp_requests_sent: u64,
@@ -59,6 +89,7 @@ pub struct Interface {
     arp: ArpCache,
     tx: VecDeque<Vec<u8>>,
     stats: Stats,
+    tcp: sockets::TcpTable,
 }
 
 impl Interface {
@@ -69,6 +100,7 @@ impl Interface {
             arp: ArpCache::default(),
             tx: VecDeque::new(),
             stats: Stats::default(),
+            tcp: sockets::TcpTable::default(),
         }
     }
 
@@ -106,7 +138,10 @@ impl Interface {
 
     /// Earliest instant at which [`Interface::poll`] has work to do.
     pub fn poll_at(&self) -> Option<Instant> {
-        self.arp.next_deadline()
+        [self.arp.next_deadline(), self.tcp_poll_at()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// Run timers that are due at `now`.
@@ -117,6 +152,7 @@ impl Interface {
         }
         self.stats.tx_unresolved += dropped as u64;
         self.arp.expire(now);
+        self.tcp_poll(now);
     }
 
     // ---- ARP -------------------------------------------------------------
@@ -321,8 +357,6 @@ impl Interface {
 
     // ---- TCP -------------------------------------------------------------
 
-    /// No sockets exist yet (M2), so every segment hits a closed port and is
-    /// answered per RFC 9293 §3.10.7.1.
     fn receive_tcp(&mut self, ip: &Ipv4Repr, payload: &[u8], now: Instant) {
         let seg = match TcpRepr::parse(payload, ip.src, ip.dst) {
             Ok(s) => s,
@@ -335,6 +369,15 @@ impl Interface {
                 return;
             }
         };
+        if self.tcp_input(ip, &seg, now) {
+            return;
+        }
+        self.reply_rst(ip, &seg, now);
+    }
+
+    /// Answer a segment for which no connection or listener exists
+    /// (RFC 9293 §3.10.7.1, CLOSED state).
+    fn reply_rst(&mut self, ip: &Ipv4Repr, seg: &TcpRepr, now: Instant) {
         // Never answer a RST with a RST; never RST a non-unicast source.
         if seg.flags.contains(Flags::RST) || !is_unicast(ip.src) {
             return;
@@ -831,5 +874,62 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(i.stats().rx_frames, 200_001);
+    }
+
+    #[test]
+    fn syn_to_listener_gets_syn_ack_with_mss() {
+        let (mut i, now) = learned();
+        i.tcp_listen(80, 4).unwrap();
+        i.receive(&tcp_frame(&syn()), now);
+        let bytes = sent_tcp(&mut i);
+        let s = TcpRepr::parse(&bytes, US_IP, PEER_IP).unwrap();
+        assert_eq!(s.flags, Flags::SYN);
+        assert_eq!(s.ack, Some(SeqNum(1001)));
+        assert_eq!(s.mss, Some(crate::tcp::MSS));
+        assert_eq!((s.src_port, s.dst_port), (80, 40000));
+    }
+
+    #[test]
+    fn ack_to_listener_without_connection_gets_rst() {
+        let (mut i, now) = learned();
+        i.tcp_listen(80, 4).unwrap();
+        let stray = TcpRepr {
+            ack: Some(SeqNum(777)),
+            flags: Flags::empty(),
+            mss: None,
+            window_scale: None,
+            sack_permitted: false,
+            ..syn()
+        };
+        i.receive(&tcp_frame(&stray), now);
+        let bytes = sent_tcp(&mut i);
+        let rst = TcpRepr::parse(&bytes, US_IP, PEER_IP).unwrap();
+        assert_eq!(
+            (rst.seq, rst.ack, rst.flags),
+            (SeqNum(777), None, Flags::RST)
+        );
+    }
+
+    #[test]
+    fn rst_to_listener_is_ignored() {
+        let (mut i, now) = learned();
+        i.tcp_listen(80, 4).unwrap();
+        i.receive(
+            &tcp_frame(&TcpRepr {
+                flags: Flags::RST,
+                ..syn()
+            }),
+            now,
+        );
+        assert!(i.poll_transmit().is_none());
+    }
+
+    #[test]
+    fn config_from_cidr() {
+        let c = Config::from_cidr("10.0.0.2/24", None).unwrap();
+        assert_eq!((c.ip, c.prefix_len, c.mac), (US_IP, 24, US_MAC));
+        assert!(Config::from_cidr("10.0.0.2", None).is_err());
+        assert!(Config::from_cidr("10.0.0.2/33", None).is_err());
+        assert!(Config::from_cidr("10.0.0.300/24", None).is_err());
     }
 }
