@@ -11,6 +11,8 @@ use ustack_wire::ethernet::MacAddr;
 pub const ENTRY_TTL: Duration = Duration::from_secs(60);
 /// How long to wait before re-sending an unanswered ARP request.
 pub const REQUEST_RETRY: Duration = Duration::from_secs(1);
+/// Requests sent before giving up on a neighbor (Linux: `mcast_solicit` = 3).
+pub const MAX_ATTEMPTS: u32 = 3;
 /// Max IP packets parked per unresolved neighbor (Linux: `unres_qlen`).
 pub const MAX_PENDING: usize = 16;
 
@@ -18,6 +20,7 @@ pub const MAX_PENDING: usize = 16;
 struct Pending {
     packets: Vec<Vec<u8>>,
     last_request: Instant,
+    attempts: u32,
 }
 
 #[derive(Debug, Default)]
@@ -81,6 +84,7 @@ impl ArpCache {
                     Pending {
                         packets: vec![packet],
                         last_request: now,
+                        attempts: 1,
                     },
                 );
                 (Resolve::SendRequest, None)
@@ -88,19 +92,29 @@ impl ArpCache {
         }
     }
 
-    /// Neighbors whose request should be re-sent now.
-    pub fn due_retries(&mut self, now: Instant) -> Vec<Ipv4Addr> {
-        let mut due = Vec::new();
-        for (ip, p) in self.pending.iter_mut() {
-            if now.duration_since(p.last_request) >= REQUEST_RETRY {
-                p.last_request = now;
-                due.push(*ip);
+    /// Run retry timers. Returns the neighbors whose request should be
+    /// re-sent now, and how many parked packets were dropped because their
+    /// neighbor never answered after [`MAX_ATTEMPTS`] requests.
+    pub fn poll(&mut self, now: Instant) -> (Vec<Ipv4Addr>, usize) {
+        let mut resend = Vec::new();
+        let mut dropped = 0;
+        self.pending.retain(|ip, p| {
+            if now.duration_since(p.last_request) < REQUEST_RETRY {
+                return true;
             }
-        }
-        due
+            if p.attempts >= MAX_ATTEMPTS {
+                dropped += p.packets.len();
+                return false;
+            }
+            p.attempts += 1;
+            p.last_request = now;
+            resend.push(*ip);
+            true
+        });
+        (resend, dropped)
     }
 
-    /// Earliest instant at which `due_retries` might return something.
+    /// Earliest instant at which `poll` might return something.
     pub fn next_deadline(&self) -> Option<Instant> {
         self.pending
             .values()
@@ -149,7 +163,24 @@ mod tests {
 
         let other = Ipv4Addr::new(10, 0, 0, 9);
         c.resolve_or_park(other, vec![], t);
-        assert!(c.due_retries(t).is_empty());
-        assert_eq!(c.due_retries(t + REQUEST_RETRY), vec![other]);
+        assert_eq!(c.poll(t), (vec![], 0));
+        assert_eq!(c.poll(t + REQUEST_RETRY), (vec![other], 0));
+    }
+
+    #[test]
+    fn gives_up_after_max_attempts() {
+        let mut c = ArpCache::default();
+        let mut t = Instant::now();
+        c.resolve_or_park(IP, vec![1], t);
+        c.resolve_or_park(IP, vec![2], t);
+        for _ in 1..MAX_ATTEMPTS {
+            t += REQUEST_RETRY;
+            assert_eq!(c.poll(t), (vec![IP], 0));
+        }
+        t += REQUEST_RETRY;
+        assert_eq!(c.poll(t), (vec![], 2));
+        assert!(c.next_deadline().is_none());
+        // A later send starts a fresh resolution.
+        assert_eq!(c.resolve_or_park(IP, vec![3], t).0, Resolve::SendRequest);
     }
 }
