@@ -154,7 +154,7 @@ impl Interface {
             return Err(TcpError::AddrInUse);
         }
         let iss = self.tcp.isn.isn(local, remote, now);
-        let h = self.insert_conn(Tcb::connect(local, remote, iss), None);
+        let h = self.insert_conn(Tcb::connect(local, remote, iss, now), None);
         self.flush_tcp(h, State::Closed, now);
         Ok(h)
     }
@@ -184,7 +184,7 @@ impl Interface {
                 tcb.close_reason().unwrap_or(CloseReason::Normal),
             ));
         }
-        self.with_tcb(h, now, |t| t.send(data))?
+        self.with_tcb(h, now, |t| t.send(data, now))?
             .map_err(|_| TcpError::NotWritable)
     }
 
@@ -196,7 +196,7 @@ impl Interface {
         buf: &mut [u8],
         now: Instant,
     ) -> Result<usize, TcpError> {
-        let n = self.with_tcb(h, now, |t| t.recv(buf))?;
+        let n = self.with_tcb(h, now, |t| t.recv(buf, now))?;
         let tcb = &self.tcp.conns.get(&h).ok_or(TcpError::InvalidHandle)?.tcb;
         if n > 0 || buf.is_empty() {
             Ok(n)
@@ -214,7 +214,7 @@ impl Interface {
 
     /// Close our sending side; a FIN follows any queued data.
     pub fn tcp_close(&mut self, h: SocketHandle, now: Instant) -> Result<(), TcpError> {
-        self.with_tcb(h, now, |t| t.close())
+        self.with_tcb(h, now, |t| t.close(now))
     }
 
     /// Reset the connection immediately.
@@ -229,7 +229,7 @@ impl Interface {
             return;
         };
         c.released = true;
-        let _ = self.with_tcb(h, now, |t| t.close());
+        let _ = self.with_tcb(h, now, |t| t.close(now));
     }
 
     /// Connections in the table (including ones in TIME-WAIT).
@@ -274,7 +274,7 @@ impl Interface {
             return true;
         }
         let iss = self.tcp.isn.isn(local, remote, now);
-        let h = self.insert_conn(Tcb::accept_syn(local, remote, seg, iss), Some(port));
+        let h = self.insert_conn(Tcb::accept_syn(local, remote, seg, iss, now), Some(port));
         self.flush_tcp(h, State::Listen, now);
         true
     }

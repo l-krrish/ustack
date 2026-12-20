@@ -33,7 +33,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut received = Vec::new();
     let mut buf = [0u8; 4096];
     let mut result: Result<(), TcpError> = Ok(());
-    ustack::run(&tap, &mut iface, |iface, now| {
+    let impairment = ustack::impair::Impairment::from_env()?;
+    if !impairment.is_none() {
+        println!("link impairment: {impairment:?}");
+    }
+    ustack::run_impaired(&tap, &mut iface, impairment, |iface, now| {
         if !sent && iface.tcp_state(h) == Some(State::Established) {
             println!(
                 "connected; sending {} bytes and closing our side",

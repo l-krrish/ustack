@@ -32,7 +32,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut conns: HashMap<SocketHandle, Echo> = HashMap::new();
     let mut buf = vec![0u8; 16384];
-    ustack::run(&tap, &mut iface, |iface, now| {
+    let impairment = ustack::impair::Impairment::from_env()?;
+    if !impairment.is_none() {
+        println!("link impairment: {impairment:?}");
+    }
+    ustack::run_impaired(&tap, &mut iface, impairment, |iface, now| {
         while let Some(h) = iface.tcp_accept(port) {
             let (_, remote) = iface.tcp_endpoints(h).unwrap();
             println!("{remote}: connected");

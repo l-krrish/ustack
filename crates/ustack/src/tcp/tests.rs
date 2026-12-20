@@ -63,7 +63,7 @@ fn established() -> Tcb {
 }
 
 fn established_with(syn: TcpRepr) -> Tcb {
-    let mut t = Tcb::accept_syn(L, R, &syn, ISS);
+    let mut t = Tcb::accept_syn(L, R, &syn, ISS, now());
     t.take_output();
     t.on_segment(
         &TcpRepr {
@@ -81,7 +81,7 @@ fn established_with(syn: TcpRepr) -> Tcb {
 
 #[test]
 fn passive_open_listen_to_syn_received_to_established() {
-    let mut t = Tcb::accept_syn(L, R, &syn(Some(1400), 64000), ISS);
+    let mut t = Tcb::accept_syn(L, R, &syn(Some(1400), 64000), ISS, now());
     assert_eq!(t.state(), State::SynReceived);
     let s = one(&mut t);
     assert_eq!(
@@ -99,7 +99,7 @@ fn passive_open_listen_to_syn_received_to_established() {
 
 #[test]
 fn active_open_closed_to_syn_sent_to_established() {
-    let mut t = Tcb::connect(L, R, ISS);
+    let mut t = Tcb::connect(L, R, ISS, now());
     assert_eq!(t.state(), State::SynSent);
     let s = one(&mut t);
     assert_eq!(
@@ -120,7 +120,7 @@ fn active_open_closed_to_syn_sent_to_established() {
 
 #[test]
 fn simultaneous_open_syn_sent_to_syn_received_to_established() {
-    let mut t = Tcb::connect(L, R, ISS);
+    let mut t = Tcb::connect(L, R, ISS, now());
     t.take_output();
     t.on_segment(&seg(IRS, None, Flags::SYN, &[]), now());
     assert_eq!(t.state(), State::SynReceived);
@@ -135,7 +135,7 @@ fn simultaneous_open_syn_sent_to_syn_received_to_established() {
 
 #[test]
 fn syn_sent_rst_ack_means_refused() {
-    let mut t = Tcb::connect(L, R, ISS);
+    let mut t = Tcb::connect(L, R, ISS, now());
     t.take_output();
     // A RST without an ACK of our SYN is not believed.
     t.on_segment(&seg(SeqNum(0), None, Flags::RST, &[]), now());
@@ -148,7 +148,7 @@ fn syn_sent_rst_ack_means_refused() {
 
 #[test]
 fn syn_sent_bad_ack_gets_rst() {
-    let mut t = Tcb::connect(L, R, ISS);
+    let mut t = Tcb::connect(L, R, ISS, now());
     t.take_output();
     t.on_segment(&seg(IRS, Some(ISS + 5u32), Flags::SYN, &[]), now());
     assert_eq!(t.state(), State::SynSent);
@@ -158,7 +158,7 @@ fn syn_sent_bad_ack_gets_rst() {
 
 #[test]
 fn syn_received_bad_ack_gets_rst() {
-    let mut t = Tcb::accept_syn(L, R, &syn(None, 65535), ISS);
+    let mut t = Tcb::accept_syn(L, R, &syn(None, 65535), ISS, now());
     t.take_output();
     t.on_segment(
         &seg(IRS + 1u32, Some(ISS + 7u32), Flags::empty(), &[]),
@@ -171,7 +171,7 @@ fn syn_received_bad_ack_gets_rst() {
 
 #[test]
 fn syn_received_rst_closes() {
-    let mut t = Tcb::accept_syn(L, R, &syn(None, 65535), ISS);
+    let mut t = Tcb::accept_syn(L, R, &syn(None, 65535), ISS, now());
     t.take_output();
     t.on_segment(&seg(IRS + 1u32, None, Flags::RST, &[]), now());
     assert_eq!(t.state(), State::Closed);
@@ -180,7 +180,7 @@ fn syn_received_rst_closes() {
 
 #[test]
 fn syn_received_retransmitted_syn_resends_syn_ack() {
-    let mut t = Tcb::accept_syn(L, R, &syn(None, 65535), ISS);
+    let mut t = Tcb::accept_syn(L, R, &syn(None, 65535), ISS, now());
     t.take_output();
     t.on_segment(&syn(None, 65535), now());
     assert_eq!(t.state(), State::SynReceived);
@@ -191,7 +191,7 @@ fn syn_received_retransmitted_syn_resends_syn_ack() {
 #[test]
 fn missing_peer_mss_defaults_to_536() {
     let mut t = established_with(syn(None, 65535));
-    t.send(&[7u8; 600]).unwrap();
+    t.send(&[7u8; 600], now()).unwrap();
     let out = t.take_output();
     assert_eq!(
         out.iter().map(|s| s.payload.len()).collect::<Vec<_>>(),
@@ -208,11 +208,16 @@ fn in_order_data_is_delivered_and_acked() {
         &seg(IRS + 1u32, Some(ISS + 1u32), Flags::PSH, b"hello"),
         now(),
     );
+    // A single in-order segment gets a delayed ACK.
+    none(&mut t);
+    assert_eq!(t.poll_at(), Some(now() + DELAYED_ACK));
+    t.poll(now() + DELAYED_ACK);
     let s = one(&mut t);
     assert_ack(&s, ISS + 1u32, IRS + 6u32);
-    assert_eq!(s.window, (RECV_BUF - 5) as u16);
+    // No window scaling with this peer: 16-bit window, right edge unchanged.
+    assert_eq!(s.window, u16::MAX - 5);
     let mut buf = [0u8; 16];
-    assert_eq!(t.recv(&mut buf), 5);
+    assert_eq!(t.recv(&mut buf, now()), 5);
     assert_eq!(&buf[..5], b"hello");
 }
 
@@ -242,7 +247,7 @@ fn overlapping_data_delivers_only_new_bytes() {
     );
     assert_ack(&one(&mut t), ISS + 1u32, IRS + 6u32);
     let mut buf = [0u8; 8];
-    let n = t.recv(&mut buf);
+    let n = t.recv(&mut buf, now());
     assert_eq!(&buf[..n], b"abcde");
 }
 
@@ -265,7 +270,7 @@ fn old_duplicate_is_acked_not_redelivered() {
 #[test]
 fn send_respects_peer_mss_and_window() {
     let mut t = established_with(syn(Some(100), 250));
-    assert_eq!(t.send(&[1u8; 400]).unwrap(), 400);
+    assert_eq!(t.send(&[1u8; 400], now()).unwrap(), 400);
     let out = t.take_output();
     assert_eq!(
         out.iter().map(|s| s.payload.len()).collect::<Vec<_>>(),
@@ -295,7 +300,7 @@ fn send_respects_peer_mss_and_window() {
 #[test]
 fn ack_of_data_frees_send_buffer() {
     let mut t = established();
-    t.send(b"abcdef").unwrap();
+    t.send(b"abcdef", now()).unwrap();
     t.take_output();
     t.on_segment(
         &seg(IRS + 1u32, Some(ISS + 4u32), Flags::empty(), &[]),
@@ -310,25 +315,31 @@ fn zero_window_then_recv_sends_window_update() {
     let mut t = established();
     let mut seq = IRS + 1u32;
     let chunk = [9u8; 1460];
-    while t.recv_available() < RECV_BUF {
-        let n = chunk.len().min(RECV_BUF - t.recv_available());
+    while t.rcv_wnd() > 0 {
+        let n = (t.rcv_wnd() as usize).min(chunk.len());
         t.on_segment(
             &seg(seq, Some(ISS + 1u32), Flags::empty(), &chunk[..n]),
             now(),
         );
         seq = seq + n;
     }
+    // SWS avoidance may leave the edge up to one MSS short of the buffer.
+    assert!(t.recv_available() > RECV_BUF - MSS as usize);
+    if let Some(d) = t.poll_at() {
+        t.poll(d); // flush a delayed ACK
+    }
     let last = t.take_output().pop().unwrap();
-    assert_eq!(last.window, 0);
+    assert_eq!((last.ack, last.window), (Some(seq), 0));
 
     // Data into a zero window is not accepted, just ACKed.
     t.on_segment(&seg(seq, Some(ISS + 1u32), Flags::empty(), b"x"), now());
     assert_ack(&one(&mut t), ISS + 1u32, seq);
 
     let mut buf = vec![0u8; 2000];
-    t.recv(&mut buf);
+    t.recv(&mut buf, now());
     let s = one(&mut t);
-    assert_eq!(s.window, 2000);
+    assert!(s.window >= 2000);
+    assert_eq!(s.window as u32, t.rcv_wnd());
 }
 
 // ---- RST / SYN / bad segments in synchronized states -----------------------
@@ -405,7 +416,7 @@ fn passive_close_established_close_wait_last_ack_closed() {
     assert_ack(&one(&mut t), ISS + 1u32, IRS + 2u32);
     assert!(t.at_eof());
 
-    t.close();
+    t.close(now());
     assert_eq!(t.state(), State::LastAck);
     let s = one(&mut t);
     assert_eq!(
@@ -424,7 +435,7 @@ fn passive_close_established_close_wait_last_ack_closed() {
 #[test]
 fn active_close_fin_wait_1_fin_wait_2_time_wait_closed() {
     let mut t = established();
-    t.close();
+    t.close(now());
     assert_eq!(t.state(), State::FinWait1);
     let s = one(&mut t);
     assert_eq!((s.seq, s.flags), (ISS + 1u32, Flags::FIN));
@@ -457,7 +468,7 @@ fn active_close_fin_wait_1_fin_wait_2_time_wait_closed() {
 #[test]
 fn simultaneous_close_fin_wait_1_closing_time_wait() {
     let mut t = established();
-    t.close();
+    t.close(now());
     t.take_output();
     // Peer's FIN crosses ours: it does not ack our FIN.
     t.on_segment(&seg(IRS + 1u32, Some(ISS + 1u32), Flags::FIN, &[]), now());
@@ -474,7 +485,7 @@ fn simultaneous_close_fin_wait_1_closing_time_wait() {
 #[test]
 fn fin_wait_1_fin_ack_goes_straight_to_time_wait() {
     let mut t = established();
-    t.close();
+    t.close(now());
     t.take_output();
     t.on_segment(&seg(IRS + 1u32, Some(ISS + 2u32), Flags::FIN, &[]), now());
     assert_eq!(t.state(), State::TimeWait);
@@ -484,7 +495,7 @@ fn fin_wait_1_fin_ack_goes_straight_to_time_wait() {
 #[test]
 fn time_wait_reacks_retransmitted_fin_and_restarts_timer() {
     let mut t = established();
-    t.close();
+    t.close(now());
     t.on_segment(&seg(IRS + 1u32, Some(ISS + 2u32), Flags::FIN, &[]), now());
     t.take_output();
 
@@ -499,7 +510,7 @@ fn time_wait_reacks_retransmitted_fin_and_restarts_timer() {
 fn last_ack_rst_closes() {
     let mut t = established();
     t.on_segment(&seg(IRS + 1u32, Some(ISS + 1u32), Flags::FIN, &[]), now());
-    t.close();
+    t.close(now());
     t.take_output();
     t.on_segment(&seg(IRS + 2u32, None, Flags::RST, &[]), now());
     assert_eq!(t.state(), State::Closed);
@@ -509,8 +520,8 @@ fn last_ack_rst_closes() {
 #[test]
 fn close_sends_fin_after_queued_data() {
     let mut t = established();
-    t.send(b"abc").unwrap();
-    t.close();
+    t.send(b"abc", now()).unwrap();
+    t.close(now());
     let out = t.take_output();
     assert_eq!(out.len(), 2);
     assert_eq!(
@@ -518,14 +529,14 @@ fn close_sends_fin_after_queued_data() {
         (ISS + 1u32, &b"abc"[..])
     );
     assert_eq!((out[1].seq, out[1].flags), (ISS + 4u32, Flags::FIN));
-    assert_eq!(t.send(b"more"), Err(NotWritable));
+    assert_eq!(t.send(b"more", now()), Err(NotWritable));
 }
 
 #[test]
 fn fin_waits_for_window_to_send_remaining_data() {
     let mut t = established_with(syn(Some(1460), 2));
-    t.send(b"abcd").unwrap();
-    t.close();
+    t.send(b"abcd", now()).unwrap();
+    t.close(now());
     let out = t.take_output();
     assert_eq!(out.len(), 1); // "ab"; no FIN yet
     assert_eq!(t.state(), State::Established);
@@ -559,17 +570,33 @@ fn data_and_fin_in_one_segment() {
     assert_ack(&one(&mut t), ISS + 1u32, IRS + 6u32);
     assert!(!t.at_eof());
     let mut buf = [0u8; 8];
-    assert_eq!(t.recv(&mut buf), 4);
+    assert_eq!(t.recv(&mut buf, now()), 4);
     assert!(t.at_eof());
 }
 
 #[test]
 fn close_in_syn_sent_just_closes() {
-    let mut t = Tcb::connect(L, R, ISS);
+    let mut t = Tcb::connect(L, R, ISS, now());
     t.take_output();
-    t.close();
+    t.close(now());
     assert_eq!(t.state(), State::Closed);
     none(&mut t);
+}
+
+#[test]
+fn close_in_syn_sent_with_queued_data_finishes_after_connecting() {
+    let mut t = Tcb::connect(L, R, ISS, now());
+    t.take_output();
+    t.send(b"early", now()).unwrap();
+    t.close(now());
+    assert_eq!(t.state(), State::SynSent);
+    none(&mut t);
+
+    t.on_segment(&syn_ack(65535, None), now());
+    let out = t.take_output();
+    assert_eq!(out[0].payload, b"early");
+    assert_eq!((out[1].seq, out[1].flags), (ISS + 6u32, Flags::FIN));
+    assert_eq!(t.state(), State::FinWait1);
 }
 
 #[test]
@@ -594,4 +621,418 @@ fn isn_depends_on_tuple_and_advances_with_time() {
     // M ticks every 4 µs: one second later the ISN advanced by 250_000.
     let a2 = g.isn(L, R, t0 + Duration::from_secs(1));
     assert_eq!(a2 - a, 250_000);
+}
+
+// ---- M3: retransmission (RFC 6298) -----------------------------------------
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+/// Fire the next timer; returns when it was due.
+fn fire(t: &mut Tcb) -> Instant {
+    let d = t.poll_at().expect("a timer is armed");
+    t.poll(d);
+    d
+}
+
+fn syn_ack(window: u16, wscale: Option<u8>) -> TcpRepr<'static> {
+    TcpRepr {
+        mss: Some(1460),
+        window,
+        window_scale: wscale,
+        ..seg(IRS, Some(ISS + 1u32), Flags::SYN, &[])
+    }
+}
+
+#[test]
+fn first_rtt_sample_sets_rto() {
+    let mut t = Tcb::connect(L, R, ISS, now());
+    t.take_output();
+    assert_eq!(t.rto(), RTO_INIT);
+    t.on_segment(&syn_ack(65535, None), now() + ms(100));
+    // SRTT = R = 100 ms, RTTVAR = R/2 = 50 ms, RTO = SRTT + 4·RTTVAR = 300 ms.
+    assert_eq!(t.srtt(), Some(ms(100)));
+    assert_eq!(t.rto(), ms(300));
+}
+
+#[test]
+fn later_samples_are_smoothed() {
+    let mut t = Tcb::connect(L, R, ISS, now());
+    t.take_output();
+    let t1 = now() + ms(100);
+    t.on_segment(&syn_ack(65535, None), t1);
+    t.send(b"data", t1).unwrap();
+    t.take_output();
+    t.on_segment(
+        &seg(IRS + 1u32, Some(ISS + 5u32), Flags::empty(), &[]),
+        t1 + ms(300),
+    );
+    // SRTT = 7/8·100 + 1/8·300 = 125 ms; RTTVAR = 3/4·50 + 1/4·|100−300| = 87.5 ms.
+    assert_eq!(t.srtt(), Some(ms(125)));
+    assert_eq!(t.rto(), ms(125) + Duration::from_micros(87_500) * 4);
+}
+
+#[test]
+fn rto_never_goes_below_floor() {
+    let t = established(); // handshake RTT of 0
+    assert_eq!(t.srtt(), Some(Duration::ZERO));
+    assert_eq!(t.rto(), RTO_MIN);
+}
+
+#[test]
+fn karn_retransmitted_segment_gives_no_sample() {
+    let mut t = established();
+    t.send(b"abc", now()).unwrap();
+    t.take_output();
+    assert_eq!(t.poll_at(), Some(now() + RTO_MIN));
+    let d = fire(&mut t);
+    let s = one(&mut t);
+    assert_eq!((s.seq, s.payload.as_slice()), (ISS + 1u32, &b"abc"[..]));
+    assert_eq!(t.rto(), RTO_MIN * 2, "exponential backoff");
+
+    // The ACK could be for either transmission, so it must not be timed.
+    t.on_segment(
+        &seg(IRS + 1u32, Some(ISS + 4u32), Flags::empty(), &[]),
+        d + secs(5),
+    );
+    assert_eq!(t.srtt(), Some(Duration::ZERO));
+    assert_eq!(t.rto(), RTO_MIN * 2, "backoff kept until a fresh sample");
+    assert_eq!(t.poll_at(), None, "nothing in flight, timer stopped");
+}
+
+#[test]
+fn syn_is_retransmitted_with_backoff_then_times_out() {
+    let mut t = Tcb::connect(L, R, ISS, now());
+    t.take_output();
+    let mut last = now();
+    let mut gaps = Vec::new();
+    for _ in 0..MAX_SYN_RETRIES {
+        let d = fire(&mut t);
+        gaps.push(d - last);
+        last = d;
+        let s = one(&mut t);
+        assert_eq!(
+            (s.seq, s.flags, s.wscale),
+            (ISS, Flags::SYN, Some(RCV_WSCALE))
+        );
+    }
+    assert_eq!(gaps, [1, 2, 4, 8, 16, 32].map(secs));
+    let d = fire(&mut t);
+    assert_eq!(d - last, RTO_MAX, "64 s capped at 60 s");
+    assert_eq!(t.state(), State::Closed);
+    assert_eq!(t.close_reason(), Some(CloseReason::Timeout));
+    none(&mut t);
+}
+
+#[test]
+fn syn_ack_is_retransmitted_and_half_open_times_out() {
+    let mut t = Tcb::accept_syn(L, R, &syn(None, 65535), ISS, now());
+    t.take_output();
+    for _ in 0..MAX_SYNACK_RETRIES {
+        fire(&mut t);
+        let s = one(&mut t);
+        assert_eq!((s.seq, s.flags, s.ack), (ISS, Flags::SYN, Some(IRS + 1u32)));
+    }
+    fire(&mut t);
+    assert_eq!(t.close_reason(), Some(CloseReason::Timeout));
+}
+
+#[test]
+fn established_gives_up_after_max_retries() {
+    let mut t = established();
+    t.send(b"x", now()).unwrap();
+    t.take_output();
+    for _ in 0..MAX_RETRIES {
+        fire(&mut t);
+        assert_eq!(one(&mut t).payload, b"x");
+    }
+    fire(&mut t);
+    assert_eq!(t.state(), State::Closed);
+    assert_eq!(t.close_reason(), Some(CloseReason::Timeout));
+}
+
+#[test]
+fn timeout_resends_only_first_segment_rest_follows_acks() {
+    let mut t = established_with(syn(Some(100), 1000));
+    t.send(&[5u8; 300], now()).unwrap();
+    assert_eq!(t.take_output().len(), 3);
+
+    let d = fire(&mut t);
+    let s = one(&mut t);
+    assert_eq!((s.seq, s.payload.len()), (ISS + 1u32, 100));
+
+    // The peer only had the first one: the rest is resent as the ACK arrives.
+    t.on_segment(&seg(IRS + 1u32, Some(ISS + 101u32), Flags::empty(), &[]), d);
+    let out: Vec<_> = t
+        .take_output()
+        .iter()
+        .map(|s| (s.seq, s.payload.len()))
+        .collect();
+    assert_eq!(out, [(ISS + 101u32, 100), (ISS + 201u32, 100)]);
+}
+
+#[test]
+fn ack_beyond_rewound_snd_nxt_is_accepted() {
+    let mut t = established_with(syn(Some(100), 1000));
+    t.send(&[5u8; 300], now()).unwrap();
+    t.take_output();
+    let d = fire(&mut t);
+    t.take_output();
+    // Only the first segment was lost; the peer had the rest buffered.
+    t.on_segment(&seg(IRS + 1u32, Some(ISS + 301u32), Flags::empty(), &[]), d);
+    none(&mut t); // nothing to resend, and no "ACK of unsent data" response
+    assert_eq!(t.send_queued(), 0);
+    assert_eq!(t.poll_at(), None);
+}
+
+#[test]
+fn fin_is_retransmitted() {
+    let mut t = established();
+    t.close(now());
+    let fin = one(&mut t);
+    fire(&mut t);
+    let again = one(&mut t);
+    assert_eq!((again.seq, again.flags), (fin.seq, Flags::FIN));
+    assert_eq!(t.state(), State::FinWait1);
+    t.on_segment(
+        &seg(IRS + 1u32, Some(fin.seq + 1u32), Flags::empty(), &[]),
+        now(),
+    );
+    assert_eq!(t.state(), State::FinWait2);
+    assert_eq!(t.poll_at(), None);
+}
+
+// ---- M3: reassembly ----------------------------------------------------------
+
+#[test]
+fn out_of_order_segments_are_reassembled() {
+    let mut t = established();
+    t.on_segment(
+        &seg(IRS + 4u32, Some(ISS + 1u32), Flags::empty(), b"def"),
+        now(),
+    );
+    assert_ack(&one(&mut t), ISS + 1u32, IRS + 1u32); // immediate duplicate ACK
+    assert_eq!((t.recv_available(), t.reassembly_buffered()), (0, 3));
+
+    t.on_segment(
+        &seg(IRS + 1u32, Some(ISS + 1u32), Flags::empty(), b"abc"),
+        now(),
+    );
+    assert_ack(&one(&mut t), ISS + 1u32, IRS + 7u32); // gap filled: ACK everything now
+    let mut buf = [0u8; 8];
+    let n = t.recv(&mut buf, now());
+    assert_eq!(&buf[..n], b"abcdef");
+    assert_eq!(t.reassembly_buffered(), 0);
+}
+
+#[test]
+fn early_fin_is_applied_once_the_gap_fills() {
+    let mut t = established();
+    t.on_segment(
+        &seg(IRS + 4u32, Some(ISS + 1u32), Flags::FIN, b"def"),
+        now(),
+    );
+    assert_eq!(t.state(), State::Established);
+    assert_ack(&one(&mut t), ISS + 1u32, IRS + 1u32);
+
+    t.on_segment(
+        &seg(IRS + 1u32, Some(ISS + 1u32), Flags::empty(), b"abc"),
+        now(),
+    );
+    assert_eq!(t.state(), State::CloseWait);
+    assert_ack(&one(&mut t), ISS + 1u32, IRS + 8u32); // 6 bytes + FIN
+}
+
+#[test]
+fn data_beyond_the_window_is_trimmed() {
+    let mut t = established();
+    let edge = IRS + 1u32 + t.rcv_wnd();
+    t.on_segment(
+        &seg(
+            SeqNum(edge.0.wrapping_sub(5)),
+            Some(ISS + 1u32),
+            Flags::empty(),
+            &[1u8; 10],
+        ),
+        now(),
+    );
+    assert_eq!(t.reassembly_buffered(), 5);
+}
+
+// ---- M3: delayed ACK -----------------------------------------------------------
+
+#[test]
+fn every_second_segment_is_acked_at_once() {
+    let mut t = established();
+    t.on_segment(
+        &seg(IRS + 1u32, Some(ISS + 1u32), Flags::empty(), b"aa"),
+        now(),
+    );
+    none(&mut t);
+    t.on_segment(
+        &seg(IRS + 3u32, Some(ISS + 1u32), Flags::empty(), b"bb"),
+        now(),
+    );
+    assert_ack(&one(&mut t), ISS + 1u32, IRS + 5u32);
+    assert_eq!(t.poll_at(), None);
+}
+
+#[test]
+fn delayed_ack_piggybacks_on_reply_data() {
+    let mut t = established();
+    t.on_segment(
+        &seg(IRS + 1u32, Some(ISS + 1u32), Flags::PSH, b"req"),
+        now(),
+    );
+    none(&mut t);
+    t.send(b"resp", now()).unwrap();
+    let s = one(&mut t);
+    assert_eq!(
+        (s.ack, s.payload.as_slice()),
+        (Some(IRS + 4u32), &b"resp"[..])
+    );
+    assert_eq!(
+        t.poll_at(),
+        Some(now() + t.rto()),
+        "only the retransmission timer is left"
+    );
+}
+
+// ---- M3: persist timer -----------------------------------------------------------
+
+#[test]
+fn zero_window_is_probed_with_backoff_until_it_opens() {
+    let mut t = established_with(syn(Some(1460), 0));
+    t.send(b"hello", now()).unwrap();
+    none(&mut t); // window closed: nothing may be sent
+
+    let d1 = fire(&mut t);
+    assert_eq!(d1, now() + t.rto());
+    let probe = one(&mut t);
+    assert_eq!((probe.seq, probe.payload.len()), (ISS, 0)); // SND.UNA − 1
+    let d2 = t.poll_at().unwrap();
+    assert_eq!(d2 - d1, t.rto() * 2);
+
+    // The peer answers the probe with an open window: data flows, probing stops.
+    t.on_segment(&seg(IRS + 1u32, Some(ISS + 1u32), Flags::empty(), &[]), d2);
+    assert_eq!(one(&mut t).payload, b"hello");
+    assert_eq!(
+        t.poll_at(),
+        Some(d2 + t.rto()),
+        "retransmission timer, not persist"
+    );
+}
+
+// ---- M3: window scaling (RFC 7323) ------------------------------------------------
+
+#[test]
+fn window_scaling_negotiated_on_passive_open() {
+    let syn = TcpRepr {
+        window_scale: Some(7),
+        ..syn(Some(1460), 65535)
+    };
+    let mut t = Tcb::accept_syn(L, R, &syn, ISS, now());
+    let sa = one(&mut t);
+    assert_eq!((sa.wscale, sa.window), (Some(RCV_WSCALE), u16::MAX)); // SYN window unscaled
+
+    // The peer's window field now counts in units of 2^7: 100 → 12 800 bytes.
+    t.on_segment(
+        &TcpRepr {
+            window: 100,
+            ..seg(IRS + 1u32, Some(ISS + 1u32), Flags::empty(), &[])
+        },
+        now(),
+    );
+    t.send(&[0u8; 20_000], now()).unwrap();
+    let out = t.take_output();
+    assert_eq!(out.iter().map(|s| s.payload.len()).sum::<usize>(), 12_800);
+    // Ours counts in units of 2^RCV_WSCALE: the full 1 MiB buffer is advertised.
+    assert_eq!(out[0].window, (RECV_BUF >> RCV_WSCALE) as u16);
+}
+
+#[test]
+fn no_window_scaling_unless_the_peer_offers_it() {
+    let mut t = Tcb::accept_syn(L, R, &syn(Some(1460), 65535), ISS, now());
+    assert_eq!(one(&mut t).wscale, None);
+    t.on_segment(
+        &TcpRepr {
+            window: 100,
+            ..seg(IRS + 1u32, Some(ISS + 1u32), Flags::empty(), &[])
+        },
+        now(),
+    );
+    t.send(&[0u8; 20_000], now()).unwrap();
+    assert_eq!(
+        t.take_output()
+            .iter()
+            .map(|s| s.payload.len())
+            .sum::<usize>(),
+        100
+    );
+}
+
+#[test]
+fn active_open_uses_scale_from_syn_ack() {
+    let mut t = Tcb::connect(L, R, ISS, now());
+    assert_eq!(one(&mut t).wscale, Some(RCV_WSCALE));
+    t.on_segment(&syn_ack(1000, Some(2)), now()); // SYN-ACK window itself is unscaled
+    t.take_output();
+    t.send(&[0u8; 2000], now()).unwrap();
+    assert_eq!(
+        t.take_output()
+            .iter()
+            .map(|s| s.payload.len())
+            .sum::<usize>(),
+        1000
+    );
+    t.on_segment(
+        &TcpRepr {
+            window: 1000,
+            ..seg(IRS + 1u32, Some(ISS + 1001u32), Flags::empty(), &[])
+        },
+        now(),
+    );
+    // 1000 << 2 = 4000-byte window: the remaining 1000 bytes all go.
+    assert_eq!(
+        t.take_output()
+            .iter()
+            .map(|s| s.payload.len())
+            .sum::<usize>(),
+        1000
+    );
+}
+
+// ---- M3: receiver silly window syndrome avoidance -----------------------------------
+
+#[test]
+fn small_reads_do_not_reopen_the_window() {
+    let mut t = established();
+    let mut seq = IRS + 1u32;
+    let chunk = [1u8; 1460];
+    while t.rcv_wnd() > 0 {
+        let n = (t.rcv_wnd() as usize).min(chunk.len());
+        t.on_segment(
+            &seg(seq, Some(ISS + 1u32), Flags::empty(), &chunk[..n]),
+            now(),
+        );
+        seq = seq + n;
+    }
+    if let Some(d) = t.poll_at() {
+        t.poll(d);
+    }
+    t.take_output();
+
+    let mut buf = [0u8; 700];
+    t.recv(&mut buf, now());
+    none(&mut t); // 700 bytes free: not worth announcing
+    t.recv(&mut buf, now());
+    none(&mut t); // 1400: still below one MSS
+    t.recv(&mut buf, now());
+    let s = one(&mut t); // 2100 ≥ MSS: window update
+    assert!(s.window >= 2100);
 }

@@ -2,12 +2,14 @@
 //!
 //! A [`Tcb`] (transmission control block) is one connection. It consumes
 //! parsed segments plus the current time and produces [`Segment`]s for the
-//! interface to wrap in IPv4 and send. It knows nothing about IP, ARP or I/O.
+//! interface to wrap in IPv4 and send. Timers are exposed through
+//! [`Tcb::poll_at`] / [`Tcb::poll`]. It knows nothing about IP, ARP or I/O.
 //!
-//! Scope (M2): connection management in all 11 states, in-order receive,
-//! and a send path bounded by the peer's window and MSS. Retransmission,
-//! out-of-order reassembly, delayed ACKs, window scaling and zero-window
-//! probing are M3; congestion control is M5.
+//! Implemented: connection management in all 11 states (M2); retransmission
+//! with RFC 6298 RTO estimation, Karn's algorithm and backoff; out-of-order
+//! reassembly; zero-window probing; delayed ACKs; receiver SWS avoidance;
+//! RFC 7323 window scaling (M3). Congestion control is M5: until then the
+//! sender is limited only by the peer's window.
 
 use std::collections::VecDeque;
 use std::hash::BuildHasher;
@@ -16,16 +18,37 @@ use std::time::{Duration, Instant};
 
 use ustack_wire::tcp::{Flags, SeqNum, TcpRepr};
 
+use assembler::Assembler;
+
 /// MSS we advertise: 1500-byte MTU minus 20 (IPv4) and 20 (TCP).
 pub const MSS: u16 = 1460;
 /// Peer MSS assumed when the SYN carries no MSS option (RFC 9293 §3.7.1).
 pub const DEFAULT_PEER_MSS: u16 = 536;
-/// Receive buffer size. Fits the 16-bit window (no window scaling until M3).
-pub const RECV_BUF: usize = 65535;
+/// Receive buffer (and so the largest window we advertise).
+pub const RECV_BUF: usize = 1 << 20;
+/// Our window scale shift: the smallest that fits `RECV_BUF` in 16 bits.
+pub const RCV_WSCALE: u8 = 5;
 /// Send buffer size.
-pub const SEND_BUF: usize = 256 * 1024;
+pub const SEND_BUF: usize = 1 << 20;
 /// TIME-WAIT duration, 2 × MSL. Linux uses a fixed 60 s.
 pub const TIME_WAIT: Duration = Duration::from_secs(60);
+
+/// RFC 6298 §2.1 initial RTO.
+pub const RTO_INIT: Duration = Duration::from_secs(1);
+/// Lower bound on the RTO. RFC 6298 says 1 s; Linux uses 200 ms, as do we.
+pub const RTO_MIN: Duration = Duration::from_millis(200);
+/// Upper bound on the RTO (and on persist-probe backoff).
+pub const RTO_MAX: Duration = Duration::from_secs(60);
+/// Clock granularity term `G` in the RTO formula.
+const CLOCK_G: Duration = Duration::from_millis(1);
+/// Retransmissions before giving up on an established connection (Linux `tcp_retries2`).
+pub const MAX_RETRIES: u32 = 15;
+/// SYN retransmissions before giving up on an active open (Linux `tcp_syn_retries`).
+pub const MAX_SYN_RETRIES: u32 = 6;
+/// SYN-ACK retransmissions before dropping a half-open connection (Linux `tcp_synack_retries`).
+pub const MAX_SYNACK_RETRIES: u32 = 5;
+/// Longest we hold back an ACK (RFC 9293 §3.8.6.3 allows up to 500 ms; Linux ~40 ms).
+pub const DELAYED_ACK: Duration = Duration::from_millis(40);
 
 /// The 11 connection states of RFC 9293 §3.3.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -54,6 +77,8 @@ pub enum CloseReason {
     Refused,
     /// We aborted it (sent RST).
     Aborted,
+    /// The peer stopped acknowledging: retransmissions exhausted.
+    Timeout,
 }
 
 /// An outgoing segment, addressed by the owning [`Tcb`]'s endpoints.
@@ -64,6 +89,7 @@ pub struct Segment {
     pub flags: Flags,
     pub window: u16,
     pub mss: Option<u16>,
+    pub wscale: Option<u8>,
     pub payload: Vec<u8>,
 }
 
@@ -77,10 +103,21 @@ impl Segment {
             flags: self.flags,
             window: self.window,
             mss: self.mss,
-            window_scale: None,
+            window_scale: self.wscale,
             sack_permitted: false,
             payload: &self.payload,
         }
+    }
+
+    /// Sequence space this segment occupies.
+    pub fn len(&self) -> u32 {
+        self.payload.len() as u32
+            + self.flags.contains(Flags::SYN) as u32
+            + self.flags.contains(Flags::FIN) as u32
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -115,29 +152,70 @@ pub struct Tcb {
     /// True if created by a listener (affects what RST in SYN-RECEIVED means).
     passive: bool,
 
-    // Send sequence space (RFC 9293 §3.3.1).
+    // ---- send sequence space (RFC 9293 §3.3.1) ----
     iss: SeqNum,
     snd_una: SeqNum,
+    /// Next sequence number to send. Rewound to `snd_una` on timeout.
     snd_nxt: SeqNum,
+    /// Highest sequence number ever sent (BSD's `snd_max`). ACKs up to here
+    /// are valid even after `snd_nxt` was rewound.
+    snd_max: SeqNum,
+    /// Peer's window in bytes (already scaled).
     snd_wnd: u32,
     snd_wl1: SeqNum,
     snd_wl2: SeqNum,
     peer_mss: u16,
 
-    // Receive sequence space.
+    // ---- receive sequence space ----
     irs: SeqNum,
     rcv_nxt: SeqNum,
+    /// Right edge of the window we last advertised. Only moves forward.
+    rcv_adv: SeqNum,
 
+    // ---- window scaling (RFC 7323) ----
+    /// Both SYNs carried the option.
+    ws_enabled: bool,
+    /// Shift to apply to the peer's window field.
+    snd_wscale: u8,
+
+    // ---- buffers ----
     /// Data from `snd_una` onward: sent-but-unacked, then unsent.
     send_buf: VecDeque<u8>,
     recv_buf: VecDeque<u8>,
+    ooo: Assembler,
+    /// Sequence number of a FIN seen before all data preceding it arrived.
+    peer_fin_seq: Option<SeqNum>,
 
+    // ---- close ----
     /// The application has closed its sending side.
     fin_queued: bool,
-    fin_sent: bool,
+    /// Sequence number our FIN occupies, once first sent.
+    fin_seq: Option<SeqNum>,
     /// The peer's FIN has been received (no more data will arrive).
     peer_fin: bool,
-    ack_pending: bool,
+
+    // ---- ACK policy ----
+    /// Send an ACK on the next transmit, no matter what.
+    ack_now: bool,
+    /// A delayed ACK is owed by this time.
+    ack_deadline: Option<Instant>,
+    /// In-order data segments received since we last sent an ACK.
+    segs_since_ack: u32,
+
+    // ---- retransmission (RFC 6298) ----
+    rto: Duration,
+    srtt: Option<Duration>,
+    rttvar: Duration,
+    /// Timing one segment: (sequence number whose ACK ends the sample, send time).
+    rtt_probe: Option<(SeqNum, Instant)>,
+    rtx_deadline: Option<Instant>,
+    /// Consecutive timeouts without progress.
+    rtx_count: u32,
+
+    // ---- persist timer (zero-window probing) ----
+    persist_deadline: Option<Instant>,
+    persist_backoff: u32,
+
     time_wait_until: Option<Instant>,
 
     out: Vec<Segment>,
@@ -159,35 +237,44 @@ impl Tcb {
             passive,
             iss,
             snd_una: iss,
-            snd_nxt: iss + 1u32, // the SYN
+            snd_nxt: iss,
+            snd_max: iss,
             snd_wnd: 0,
             snd_wl1: SeqNum(0),
             snd_wl2: SeqNum(0),
             peer_mss: DEFAULT_PEER_MSS,
             irs: SeqNum(0),
             rcv_nxt: SeqNum(0),
+            rcv_adv: SeqNum(0),
+            ws_enabled: false,
+            snd_wscale: 0,
             send_buf: VecDeque::new(),
             recv_buf: VecDeque::new(),
+            ooo: Assembler::default(),
+            peer_fin_seq: None,
             fin_queued: false,
-            fin_sent: false,
+            fin_seq: None,
             peer_fin: false,
-            ack_pending: false,
+            ack_now: false,
+            ack_deadline: None,
+            segs_since_ack: 0,
+            rto: RTO_INIT,
+            srtt: None,
+            rttvar: Duration::ZERO,
+            rtt_probe: None,
+            rtx_deadline: None,
+            rtx_count: 0,
+            persist_deadline: None,
+            persist_backoff: 0,
             time_wait_until: None,
             out: Vec::new(),
         }
     }
 
-    /// Active open: emit a SYN and enter SYN-SENT.
-    pub fn connect(local: SocketAddrV4, remote: SocketAddrV4, iss: SeqNum) -> Tcb {
+    /// Active open: emit a SYN (offering MSS and window scaling), enter SYN-SENT.
+    pub fn connect(local: SocketAddrV4, remote: SocketAddrV4, iss: SeqNum, now: Instant) -> Tcb {
         let mut t = Tcb::new(local, remote, iss, State::SynSent, false);
-        t.out.push(Segment {
-            seq: iss,
-            ack: None,
-            flags: Flags::SYN,
-            window: t.window_field(),
-            mss: Some(MSS),
-            payload: Vec::new(),
-        });
+        t.send_syn(now);
         t
     }
 
@@ -197,13 +284,12 @@ impl Tcb {
         remote: SocketAddrV4,
         syn: &TcpRepr,
         iss: SeqNum,
+        now: Instant,
     ) -> Tcb {
         let mut t = Tcb::new(local, remote, iss, State::SynReceived, true);
-        t.irs = syn.seq;
-        t.rcv_nxt = syn.seq + 1u32;
-        t.peer_mss = syn.mss.unwrap_or(DEFAULT_PEER_MSS).min(MSS);
-        t.snd_wnd = syn.window as u32;
-        t.send_syn_ack();
+        t.learn_peer_syn(syn);
+        t.snd_wnd = syn.window as u32; // SYN windows are never scaled
+        t.send_syn(now);
         t
     }
 
@@ -235,6 +321,18 @@ impl Tcb {
     pub fn send_queued(&self) -> usize {
         self.send_buf.len()
     }
+    /// Current retransmission timeout.
+    pub fn rto(&self) -> Duration {
+        self.rto
+    }
+    /// Smoothed RTT, once at least one sample was taken.
+    pub fn srtt(&self) -> Option<Duration> {
+        self.srtt
+    }
+    /// Bytes received out of order, waiting for a gap to fill.
+    pub fn reassembly_buffered(&self) -> usize {
+        self.ooo.buffered()
+    }
 
     /// Segments produced since the last call.
     pub fn take_output(&mut self) -> Vec<Segment> {
@@ -243,22 +341,43 @@ impl Tcb {
 
     /// Next instant at which [`Tcb::poll`] has work.
     pub fn poll_at(&self) -> Option<Instant> {
-        self.time_wait_until
+        [
+            self.time_wait_until,
+            self.rtx_deadline,
+            self.persist_deadline,
+            self.ack_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
+    /// Run the timers that are due at `now`.
     pub fn poll(&mut self, now: Instant) {
-        if let Some(t) = self.time_wait_until
-            && now >= t
-        {
-            self.time_wait_until = None;
+        if self.time_wait_until.is_some_and(|t| now >= t) {
             self.set_closed(CloseReason::Normal);
+            return;
         }
+        if self.rtx_deadline.is_some_and(|t| now >= t) {
+            self.on_rtx_timeout(now);
+            // Only the first unacked segment goes out on a timeout; the rest
+            // follow as ACKs arrive. Do not run `transmit` here.
+            return;
+        }
+        if self.persist_deadline.is_some_and(|t| now >= t) {
+            self.send_window_probe(now);
+        }
+        if self.ack_deadline.is_some_and(|t| now >= t) {
+            self.ack_deadline = None;
+            self.ack_now = true;
+        }
+        self.transmit(now);
     }
 
     // ---- user calls ------------------------------------------------------
 
     /// Queue data. Returns how many bytes were accepted (bounded by buffer space).
-    pub fn send(&mut self, data: &[u8]) -> Result<usize, NotWritable> {
+    pub fn send(&mut self, data: &[u8], now: Instant) -> Result<usize, NotWritable> {
         let writable = matches!(
             self.state,
             State::SynSent | State::SynReceived | State::Established | State::CloseWait
@@ -268,32 +387,41 @@ impl Tcb {
         }
         let n = data.len().min(self.send_capacity());
         self.send_buf.extend(&data[..n]);
-        self.transmit();
+        self.transmit(now);
         Ok(n)
     }
 
     /// Read received data into `buf`.
-    pub fn recv(&mut self, buf: &mut [u8]) -> usize {
-        let before = self.rcv_wnd();
+    pub fn recv(&mut self, buf: &mut [u8], now: Instant) -> usize {
         let n = buf.len().min(self.recv_buf.len());
         for (dst, src) in buf.iter_mut().zip(self.recv_buf.drain(..n)) {
             *dst = src;
         }
-        // Window update once a closed-ish window opens by at least one MSS.
-        if before < MSS as u32 && self.rcv_wnd() >= MSS as u32 && self.is_synchronized() {
-            self.ack_pending = true;
-            self.transmit();
+        // Explicit window update, like Linux: only when our advertised window
+        // has fallen below half its maximum and can now grow by a useful
+        // amount (receiver SWS avoidance). Otherwise the next ACK carries it.
+        let half = self.max_window().min(RECV_BUF as u32) / 2;
+        if n > 0
+            && self.is_synchronized()
+            && self.rcv_wnd() < half
+            && self.window_growth() >= self.sws_threshold()
+        {
+            self.ack_now = true;
+            self.transmit(now);
         }
         n
     }
 
     /// Close our sending side (the FIN goes after any queued data).
-    pub fn close(&mut self) {
+    pub fn close(&mut self, now: Instant) {
         match self.state {
-            State::SynSent | State::Listen => self.set_closed(CloseReason::Normal),
-            State::SynReceived | State::Established | State::CloseWait => {
+            // Nothing queued: just give up on connecting (RFC 9293 §3.10.4).
+            State::SynSent if self.send_buf.is_empty() => self.set_closed(CloseReason::Normal),
+            State::Listen => self.set_closed(CloseReason::Normal),
+            // Data queued: keep it, and send the FIN once established.
+            State::SynSent | State::SynReceived | State::Established | State::CloseWait => {
                 self.fin_queued = true;
-                self.transmit();
+                self.transmit(now);
             }
             _ => {} // already closing or closed
         }
@@ -309,14 +437,7 @@ impl Tcb {
                 | State::FinWait2
                 | State::CloseWait
         ) {
-            self.out.push(Segment {
-                seq: self.snd_nxt,
-                ack: None,
-                flags: Flags::RST,
-                window: 0,
-                mss: None,
-                payload: Vec::new(),
-            });
+            self.send_rst(self.snd_nxt);
         }
         self.set_closed(CloseReason::Aborted);
     }
@@ -325,18 +446,20 @@ impl Tcb {
 
     pub fn on_segment(&mut self, seg: &TcpRepr, now: Instant) {
         match self.state {
-            State::Closed | State::Listen => {} // handled by the interface
-            State::SynSent => self.on_syn_sent(seg),
+            State::Closed | State::Listen => return, // handled by the interface
+            State::SynSent => self.on_syn_sent(seg, now),
             _ => self.on_synchronized(seg, now),
         }
-        self.transmit();
+        if self.state != State::Closed {
+            self.transmit(now);
+        }
     }
 
     /// §3.10.7.3
-    fn on_syn_sent(&mut self, seg: &TcpRepr) {
+    fn on_syn_sent(&mut self, seg: &TcpRepr, now: Instant) {
         let rst = seg.flags.contains(Flags::RST);
         if let Some(ack) = seg.ack
-            && (ack <= self.iss || ack > self.snd_nxt)
+            && (ack <= self.iss || ack > self.snd_max)
         {
             if !rst {
                 self.send_rst(ack);
@@ -353,22 +476,18 @@ impl Tcb {
         if !seg.flags.contains(Flags::SYN) {
             return;
         }
-        self.irs = seg.seq;
-        self.rcv_nxt = seg.seq + 1u32;
-        self.peer_mss = seg.mss.unwrap_or(DEFAULT_PEER_MSS).min(MSS);
+        self.learn_peer_syn(seg);
         if let Some(ack) = seg.ack {
-            self.snd_una = ack;
-        }
-        if self.snd_una > self.iss {
-            // Normal case: SYN-ACK.
+            // SYN-ACK: our SYN is acknowledged.
+            self.on_new_ack(ack, now);
             self.state = State::Established;
             self.set_window(seg);
-            self.ack_pending = true;
+            self.ack_now = true;
         } else {
             // Simultaneous open: both sides sent SYN.
             self.state = State::SynReceived;
             self.snd_wnd = seg.window as u32;
-            self.send_syn_ack();
+            self.send_syn(now);
         }
     }
 
@@ -379,11 +498,13 @@ impl Tcb {
         {
             match seg.ack {
                 // Retransmitted SYN: our SYN-ACK was probably lost.
-                None => self.send_syn_ack(),
+                None => self.send_syn(now),
                 // Simultaneous open: the peer's SYN-ACK acknowledges our SYN.
-                Some(ack) if self.snd_una < ack && ack <= self.snd_nxt => {
-                    self.establish(seg, ack);
-                    self.ack_pending = true;
+                Some(ack) if self.snd_una < ack && ack <= self.snd_max => {
+                    self.on_new_ack(ack, now);
+                    self.state = State::Established;
+                    self.set_window(seg);
+                    self.ack_now = true;
                 }
                 Some(ack) => self.send_rst(ack),
             }
@@ -399,14 +520,14 @@ impl Tcb {
                 // Retransmitted FIN: our last ACK was lost. Re-ACK, restart 2MSL.
                 self.time_wait_until = Some(now + TIME_WAIT);
             }
-            self.ack_pending = true;
+            self.ack_now = true;
             return;
         }
 
         // 2. RST (RFC 5961 §3.2: only an exact match resets; else challenge ACK).
         if seg.flags.contains(Flags::RST) {
             if seg.seq != self.rcv_nxt {
-                self.ack_pending = true;
+                self.ack_now = true;
                 return;
             }
             let reason = match self.state {
@@ -420,35 +541,33 @@ impl Tcb {
 
         // 4. SYN in a synchronized state (RFC 5961 §4.2: challenge ACK).
         if seg.flags.contains(Flags::SYN) {
-            self.ack_pending = true;
+            self.ack_now = true;
             return;
         }
 
         // 5. ACK field.
         let Some(ack) = seg.ack else { return };
         if self.state == State::SynReceived {
-            if self.snd_una < ack && ack <= self.snd_nxt {
-                self.establish(seg, ack);
+            if self.snd_una < ack && ack <= self.snd_max {
+                self.state = State::Established;
+                self.set_window(seg);
             } else {
                 self.send_rst(ack);
                 return;
             }
         }
-        if ack > self.snd_nxt {
+        if ack > self.snd_max {
             // Acknowledges something we never sent.
-            self.ack_pending = true;
+            self.ack_now = true;
             return;
         }
         if self.snd_una < ack {
-            let acked = ack.diff(self.snd_una) as usize;
-            let data = acked.min(self.send_buf.len());
-            self.send_buf.drain(..data);
-            self.snd_una = ack;
+            self.on_new_ack(ack, now);
         }
         if self.snd_una <= ack {
             self.update_window(seg);
         }
-        let fin_acked = self.fin_sent && self.snd_una == self.snd_nxt;
+        let fin_acked = self.fin_acked();
         match self.state {
             State::FinWait1 if fin_acked => self.state = State::FinWait2,
             State::Closing if fin_acked => self.enter_time_wait(now),
@@ -459,49 +578,209 @@ impl Tcb {
             _ => {}
         }
 
-        // 7. Segment text (in-order only; reassembly is M3).
-        let mut fin_in_order = seg.flags.contains(Flags::FIN);
-        let offset = self.rcv_nxt.diff(seg.seq); // > 0: starts with old bytes
-        if offset < 0 {
-            // Starts beyond rcv_nxt: out of order. Drop text and FIN, dup-ACK.
-            self.ack_pending = true;
-            return;
+        // 7 + 8. Segment text and FIN.
+        if matches!(
+            self.state,
+            State::Established | State::FinWait1 | State::FinWait2
+        ) {
+            self.receive_data(seg, now);
         }
-        let offset = offset as usize;
-        if !seg.payload.is_empty() || offset > 0 {
-            self.ack_pending = true;
+    }
+
+    /// Accept payload (in or out of order) and a FIN, and decide how soon to ACK.
+    fn receive_data(&mut self, seg: &TcpRepr, now: Instant) {
+        let fin = seg.flags.contains(Flags::FIN);
+        if seg.payload.is_empty() && !fin {
+            return; // pure ACK: nothing to acknowledge
         }
-        if offset < seg.payload.len() {
-            let new = &seg.payload[offset..];
-            if matches!(
-                self.state,
-                State::Established | State::FinWait1 | State::FinWait2
-            ) {
-                let take = new.len().min(RECV_BUF - self.recv_buf.len());
-                self.recv_buf.extend(&new[..take]);
-                self.rcv_nxt = self.rcv_nxt + take;
-                fin_in_order &= take == new.len();
-            }
-        } else if offset > seg.payload.len() {
-            fin_in_order = false; // the FIN itself is old
+        if fin && !self.peer_fin {
+            self.peer_fin_seq = Some(seg.seq + seg.payload.len());
         }
 
-        // 8. FIN.
-        if fin_in_order && !self.peer_fin {
+        let before = self.rcv_nxt;
+        let had_gap = !self.ooo.is_empty();
+        let wnd = self.rcv_wnd();
+        self.ooo.insert(seg.seq, seg.payload, self.rcv_nxt, wnd);
+        while let Some(chunk) = self.ooo.pop_front(self.rcv_nxt) {
+            self.rcv_nxt = self.rcv_nxt + chunk.len();
+            self.recv_buf.extend(chunk);
+        }
+
+        let mut fin_now = false;
+        if let Some(f) = self.peer_fin_seq
+            && f == self.rcv_nxt
+            && !self.peer_fin
+        {
             self.rcv_nxt = self.rcv_nxt + 1u32;
             self.peer_fin = true;
-            self.ack_pending = true;
+            self.peer_fin_seq = None;
+            fin_now = true;
+            let fin_acked = self.fin_acked();
             match self.state {
-                State::SynReceived | State::Established => self.state = State::CloseWait,
+                State::Established => self.state = State::CloseWait,
                 State::FinWait1 if fin_acked => self.enter_time_wait(now),
                 State::FinWait1 => self.state = State::Closing,
                 State::FinWait2 => self.enter_time_wait(now),
                 _ => {}
             }
         }
+
+        // RFC 9293 §3.8.6.3 / RFC 5681 §4.2: delay ACKs for in-order data
+        // (at most every second segment, at most DELAYED_ACK late), but ACK
+        // immediately on anything out of order, duplicate, gap-filling or FIN.
+        let in_order =
+            seg.seq == before && !had_gap && self.ooo.is_empty() && self.rcv_nxt != before;
+        if in_order && !fin_now {
+            self.segs_since_ack += 1;
+            if self.segs_since_ack >= 2 {
+                self.ack_now = true;
+            } else if self.ack_deadline.is_none() {
+                self.ack_deadline = Some(now + DELAYED_ACK);
+            }
+        } else {
+            self.ack_now = true;
+        }
     }
 
-    // ---- helpers ---------------------------------------------------------
+    // ---- ACK processing / RTT ----------------------------------------------
+
+    /// `ack` advances `snd_una`: free acknowledged data, take an RTT sample,
+    /// and manage the retransmission timer (RFC 6298 §5).
+    fn on_new_ack(&mut self, ack: SeqNum, now: Instant) {
+        if let Some((end, sent)) = self.rtt_probe
+            && ack >= end
+        {
+            self.rtt_sample(now.saturating_duration_since(sent));
+            self.rtt_probe = None;
+        }
+        let mut acked = ack.diff(self.snd_una) as usize;
+        if self.snd_una == self.iss {
+            acked -= 1; // the SYN occupies one sequence number but no data
+        }
+        let data = acked.min(self.send_buf.len());
+        self.send_buf.drain(..data);
+        self.snd_una = ack;
+        if self.snd_nxt < self.snd_una {
+            self.snd_nxt = self.snd_una; // peer had data we were about to resend
+        }
+        self.rtx_count = 0;
+        self.rtx_deadline = (self.snd_una != self.snd_max).then(|| now + self.rto);
+    }
+
+    /// RFC 6298 §2.2–2.4.
+    fn rtt_sample(&mut self, r: Duration) {
+        match self.srtt {
+            None => {
+                self.srtt = Some(r);
+                self.rttvar = r / 2;
+            }
+            Some(srtt) => {
+                let err = srtt.abs_diff(r);
+                self.rttvar = (self.rttvar * 3 + err) / 4;
+                self.srtt = Some((srtt * 7 + r) / 8);
+            }
+        }
+        let srtt = self.srtt.unwrap();
+        self.rto = (srtt + CLOCK_G.max(self.rttvar * 4)).clamp(RTO_MIN, RTO_MAX);
+    }
+
+    /// RFC 6298 §5.4–5.7: back off, forget the RTT sample (Karn), resend
+    /// the first unacknowledged segment, or give up.
+    fn on_rtx_timeout(&mut self, now: Instant) {
+        self.rtx_deadline = None;
+        let limit = match self.state {
+            State::SynSent => MAX_SYN_RETRIES,
+            State::SynReceived => MAX_SYNACK_RETRIES,
+            _ => MAX_RETRIES,
+        };
+        if self.rtx_count >= limit {
+            self.set_closed(CloseReason::Timeout);
+            return;
+        }
+        self.rtx_count += 1;
+        self.rto = (self.rto * 2).min(RTO_MAX);
+        self.rtt_probe = None;
+
+        match self.state {
+            State::SynSent | State::SynReceived => self.send_syn(now),
+            _ => {
+                self.snd_nxt = self.snd_una;
+                if !self.send_buf.is_empty() {
+                    let n = self.send_buf.len().min(self.peer_mss as usize);
+                    let payload: Vec<u8> = self.send_buf.range(..n).copied().collect();
+                    let flags = if n == self.send_buf.len() {
+                        Flags::PSH
+                    } else {
+                        Flags::empty()
+                    };
+                    self.push(self.snd_una, flags, payload, now);
+                    self.snd_nxt = self.snd_una + n;
+                } else if let Some(f) = self.fin_seq
+                    && !self.fin_acked()
+                {
+                    self.push(f, Flags::FIN, Vec::new(), now);
+                    self.snd_nxt = f + 1u32;
+                }
+            }
+        }
+    }
+
+    // ---- window management ---------------------------------------------------
+
+    /// Record what the peer's SYN tells us: sequence numbers, MSS, window scale.
+    fn learn_peer_syn(&mut self, syn: &TcpRepr) {
+        self.irs = syn.seq;
+        self.rcv_nxt = syn.seq + 1u32;
+        self.peer_mss = syn.mss.unwrap_or(DEFAULT_PEER_MSS).min(MSS);
+        if let Some(shift) = syn.window_scale {
+            self.ws_enabled = true;
+            self.snd_wscale = shift;
+        }
+        // Our SYN/SYN-ACK advertises an unscaled 16-bit window.
+        self.rcv_adv = self.rcv_nxt + (RECV_BUF as u32).min(u16::MAX as u32);
+    }
+
+    /// Largest window we can express: 16 bits, scaled if negotiated.
+    fn max_window(&self) -> u32 {
+        if self.ws_enabled {
+            (u16::MAX as u32) << RCV_WSCALE
+        } else {
+            u16::MAX as u32
+        }
+    }
+
+    /// RCV.WND: what we advertised and still have room for.
+    fn rcv_wnd(&self) -> u32 {
+        self.rcv_adv.diff(self.rcv_nxt).max(0) as u32
+    }
+
+    /// How far our right edge could move forward if we advertised now.
+    fn window_growth(&self) -> u32 {
+        let free = ((RECV_BUF - self.recv_buf.len()) as u32).min(self.max_window());
+        (self.rcv_nxt + free).diff(self.rcv_adv).max(0) as u32
+    }
+
+    /// Receiver SWS avoidance (RFC 9293 §3.8.6.2.2): only open the window by
+    /// at least min(half the buffer, one MSS) at a time.
+    fn sws_threshold(&self) -> u32 {
+        (RECV_BUF as u32 / 2).min(MSS as u32)
+    }
+
+    /// The 16-bit window field for a non-SYN segment, moving the advertised
+    /// right edge forward when the growth is worth it. The edge never moves back.
+    fn window_field(&mut self) -> u16 {
+        let growth = self.window_growth();
+        if growth >= self.sws_threshold() {
+            self.rcv_adv = self.rcv_adv + growth;
+        }
+        let wnd = self.rcv_wnd();
+        let field = if self.ws_enabled {
+            wnd >> RCV_WSCALE
+        } else {
+            wnd
+        };
+        field.min(u16::MAX as u32) as u16
+    }
 
     fn acceptable(&self, seg: &TcpRepr) -> bool {
         let len = seg.segment_len() as u32;
@@ -517,10 +796,19 @@ impl Tcb {
         }
     }
 
-    fn establish(&mut self, seg: &TcpRepr, ack: SeqNum) {
-        self.state = State::Established;
-        self.snd_una = ack;
-        self.set_window(seg);
+    fn set_window(&mut self, seg: &TcpRepr) {
+        let shift = if seg.flags.contains(Flags::SYN) || !self.ws_enabled {
+            0
+        } else {
+            self.snd_wscale
+        };
+        self.snd_wnd = (seg.window as u32) << shift;
+        self.snd_wl1 = seg.seq;
+        self.snd_wl2 = seg.ack.unwrap_or(self.snd_una);
+        if self.snd_wnd > 0 {
+            self.persist_deadline = None;
+            self.persist_backoff = 0;
+        }
     }
 
     /// Update the send window from `seg`, but never from an older segment
@@ -532,47 +820,50 @@ impl Tcb {
         }
     }
 
-    fn set_window(&mut self, seg: &TcpRepr) {
-        self.snd_wnd = seg.window as u32;
-        self.snd_wl1 = seg.seq;
-        self.snd_wl2 = seg.ack.unwrap_or(self.snd_una);
+    // ---- small helpers -------------------------------------------------------
+
+    fn fin_acked(&self) -> bool {
+        self.fin_seq.is_some_and(|f| self.snd_una > f)
     }
 
     fn enter_time_wait(&mut self, now: Instant) {
         self.state = State::TimeWait;
         self.time_wait_until = Some(now + TIME_WAIT);
+        self.rtx_deadline = None;
+        self.persist_deadline = None;
     }
 
     fn set_closed(&mut self, reason: CloseReason) {
         self.state = State::Closed;
         self.close_reason.get_or_insert(reason);
         self.time_wait_until = None;
-        self.ack_pending = false;
+        self.rtx_deadline = None;
+        self.persist_deadline = None;
+        self.ack_deadline = None;
+        self.ack_now = false;
     }
 
     fn is_synchronized(&self) -> bool {
         !matches!(self.state, State::Closed | State::Listen | State::SynSent)
     }
 
-    fn rcv_wnd(&self) -> u32 {
-        (RECV_BUF - self.recv_buf.len()) as u32
-    }
+    // ---- output ----------------------------------------------------------------
 
-    fn window_field(&self) -> u16 {
-        self.rcv_wnd().min(u16::MAX as u32) as u16
-    }
-
-    fn send_syn_ack(&mut self) {
-        let window = self.window_field();
-        self.out.push(Segment {
+    /// SYN (SYN-SENT) or SYN-ACK (SYN-RECEIVED), first send or retransmission.
+    fn send_syn(&mut self, now: Instant) {
+        let synack = self.state == State::SynReceived;
+        let offer_ws = !synack || self.ws_enabled;
+        let seg = Segment {
             seq: self.iss,
-            ack: Some(self.rcv_nxt),
+            ack: synack.then_some(self.rcv_nxt),
             flags: Flags::SYN,
-            window,
+            window: (RECV_BUF as u32).min(u16::MAX as u32) as u16, // never scaled
             mss: Some(MSS),
+            wscale: offer_ws.then_some(RCV_WSCALE),
             payload: Vec::new(),
-        });
-        self.ack_pending = false;
+        };
+        self.emit(seg, now);
+        self.snd_nxt = self.iss + 1u32;
     }
 
     fn send_rst(&mut self, seq: SeqNum) {
@@ -582,64 +873,124 @@ impl Tcb {
             flags: Flags::RST,
             window: 0,
             mss: None,
+            wscale: None,
             payload: Vec::new(),
         });
     }
 
+    /// Zero-window probe: an empty segment with an old sequence number, which
+    /// the peer must answer with an ACK carrying its current window.
+    fn send_window_probe(&mut self, now: Instant) {
+        self.push(
+            SeqNum(self.snd_una.0.wrapping_sub(1)),
+            Flags::empty(),
+            Vec::new(),
+            now,
+        );
+        self.persist_backoff += 1;
+        let wait = self
+            .rto
+            .saturating_mul(1 << self.persist_backoff.min(16))
+            .min(RTO_MAX);
+        self.persist_deadline = Some(now + wait);
+    }
+
     /// A segment carrying ACK = RCV.NXT and our current window.
-    fn push(&mut self, seq: SeqNum, flags: Flags, payload: Vec<u8>) {
+    fn push(&mut self, seq: SeqNum, flags: Flags, payload: Vec<u8>, now: Instant) {
         let window = self.window_field();
-        self.out.push(Segment {
+        let seg = Segment {
             seq,
             ack: Some(self.rcv_nxt),
             flags,
             window,
             mss: None,
+            wscale: None,
             payload,
-        });
-        self.ack_pending = false;
+        };
+        self.emit(seg, now);
     }
 
-    /// Send whatever the window allows, then our FIN, then any owed ACK.
-    fn transmit(&mut self) {
-        if matches!(self.state, State::Established | State::CloseWait) {
-            loop {
-                let in_flight = self.snd_nxt.diff(self.snd_una) as usize;
-                let unsent = self.send_buf.len() - in_flight;
-                let window_left = (self.snd_wnd as usize).saturating_sub(in_flight);
-                let n = unsent.min(window_left).min(self.peer_mss as usize);
+    /// Queue a segment; it ACKs everything so far, and if it occupies sequence
+    /// space it (re)arms the retransmission timer and may start an RTT sample.
+    fn emit(&mut self, seg: Segment, now: Instant) {
+        if seg.ack.is_some() {
+            self.ack_now = false;
+            self.ack_deadline = None;
+            self.segs_since_ack = 0;
+        }
+        let len = seg.len();
+        if len > 0 {
+            let end = seg.seq + len;
+            if end > self.snd_max {
+                // New data: time it, unless a sample is already running.
+                if self.rtt_probe.is_none() {
+                    self.rtt_probe = Some((end, now));
+                }
+                self.snd_max = end;
+            }
+            self.rtx_deadline.get_or_insert(now + self.rto);
+        }
+        self.out.push(seg);
+    }
+
+    /// Send whatever the window allows (new data, or data after a rewind),
+    /// then our FIN, then any owed ACK; arm the persist timer if stuck.
+    fn transmit(&mut self, now: Instant) {
+        let can_send = matches!(
+            self.state,
+            State::Established
+                | State::CloseWait
+                | State::FinWait1
+                | State::Closing
+                | State::LastAck
+        );
+        if can_send {
+            let data_end = self.snd_una + self.send_buf.len();
+            while self.snd_nxt < data_end {
+                let in_flight = self.snd_nxt.diff(self.snd_una) as u32;
+                let window_left = self.snd_wnd.saturating_sub(in_flight);
+                let unsent = data_end.diff(self.snd_nxt) as u32;
+                let n = unsent.min(window_left).min(self.peer_mss as u32) as usize;
                 if n == 0 {
                     break;
                 }
-                let payload: Vec<u8> = self
-                    .send_buf
-                    .range(in_flight..in_flight + n)
-                    .copied()
-                    .collect();
-                let flags = if n == unsent {
+                let off = in_flight as usize;
+                let payload: Vec<u8> = self.send_buf.range(off..off + n).copied().collect();
+                let flags = if n as u32 == unsent {
                     Flags::PSH
                 } else {
                     Flags::empty()
                 };
-                self.push(self.snd_nxt, flags, payload);
+                self.push(self.snd_nxt, flags, payload, now);
                 self.snd_nxt = self.snd_nxt + n;
             }
-            let all_sent = self.snd_nxt.diff(self.snd_una) as usize == self.send_buf.len();
-            if self.fin_queued && !self.fin_sent && all_sent {
-                self.push(self.snd_nxt, Flags::FIN, Vec::new());
-                self.snd_nxt = self.snd_nxt + 1u32;
-                self.fin_sent = true;
-                self.state = match self.state {
-                    State::Established => State::FinWait1,
-                    _ => State::LastAck,
-                };
+            if self.fin_queued && self.snd_nxt == data_end && !self.fin_acked() {
+                self.push(data_end, Flags::FIN, Vec::new(), now);
+                self.snd_nxt = data_end + 1u32;
+                if self.fin_seq.is_none() {
+                    self.fin_seq = Some(data_end);
+                    self.state = match self.state {
+                        State::Established => State::FinWait1,
+                        State::CloseWait => State::LastAck,
+                        s => s,
+                    };
+                }
+            }
+            // Peer's window is closed with data waiting and nothing in flight:
+            // probe it, or we could wait forever for a lost window update.
+            let stuck =
+                self.snd_wnd == 0 && self.snd_nxt < data_end && self.snd_nxt == self.snd_una;
+            if stuck && self.persist_deadline.is_none() && self.rtx_deadline.is_none() {
+                self.persist_deadline = Some(now + self.rto);
             }
         }
-        if self.ack_pending && self.is_synchronized() {
-            self.push(self.snd_nxt, Flags::empty(), Vec::new());
+        if self.ack_now && self.is_synchronized() {
+            self.push(self.snd_nxt, Flags::empty(), Vec::new(), now);
         }
     }
 }
+
+mod assembler;
 
 #[cfg(test)]
 mod tests;

@@ -274,3 +274,267 @@ fn connect_without_route_fails() {
         Err(TcpError::NoRoute)
     );
 }
+
+// ---- lossy network simulation (M3) ------------------------------------------
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+/// Link impairments, applied independently to every frame in each direction.
+#[derive(Clone, Copy, Debug)]
+struct Faults {
+    loss: f64,
+    dup: f64,
+    /// Probability a frame gets extra random delay (so later frames overtake it).
+    reorder: f64,
+    delay: Duration,
+    jitter: Duration,
+}
+
+const BAD_LINK: Faults = Faults {
+    loss: 0.05,
+    dup: 0.02,
+    reorder: 0.10,
+    delay: Duration::from_millis(10),
+    jitter: Duration::from_millis(30),
+};
+
+/// A frame on the wire: (arrival time, tiebreak, to_b, bytes).
+type InFlight = (Instant, u64, bool, Vec<u8>);
+
+/// Two stacks joined by an impaired link, driven by a discrete-event loop:
+/// virtual time jumps straight to the next frame arrival or timer.
+struct LossyNet {
+    a: Interface,
+    b: Interface,
+    now: Instant,
+    faults: Faults,
+    rng: u64,
+    wire: BinaryHeap<Reverse<InFlight>>,
+    seq: u64,
+    sent: u64,
+    dropped: u64,
+}
+
+impl LossyNet {
+    fn new(seed: u64, faults: Faults) -> LossyNet {
+        let Net { a, b, now } = Net::new();
+        LossyNet {
+            a,
+            b,
+            now,
+            faults,
+            rng: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+            wire: BinaryHeap::new(),
+            seq: 0,
+            sent: 0,
+            dropped: 0,
+        }
+    }
+
+    fn rand(&mut self) -> f64 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 7;
+        self.rng ^= self.rng << 17;
+        (self.rng >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// Move everything both stacks queued onto the wire, applying faults.
+    fn launch(&mut self) {
+        let mut frames = Vec::new();
+        while let Some(f) = self.a.poll_transmit() {
+            frames.push((true, f));
+        }
+        while let Some(f) = self.b.poll_transmit() {
+            frames.push((false, f));
+        }
+        for (to_b, f) in frames {
+            self.sent += 1;
+            if self.rand() < self.faults.loss {
+                self.dropped += 1;
+                continue;
+            }
+            let copies = if self.rand() < self.faults.dup { 2 } else { 1 };
+            for _ in 0..copies {
+                let mut d = self.faults.delay;
+                if self.rand() < self.faults.reorder {
+                    d += self.faults.jitter.mul_f64(self.rand());
+                }
+                self.seq += 1;
+                self.wire
+                    .push(Reverse((self.now + d, self.seq, to_b, f.clone())));
+            }
+        }
+    }
+
+    /// Advance to the next event. Returns false if nothing will ever happen.
+    fn step(&mut self) -> bool {
+        self.launch();
+        let next_frame = self.wire.peek().map(|Reverse((t, ..))| *t);
+        let Some(next) = [next_frame, self.a.poll_at(), self.b.poll_at()]
+            .into_iter()
+            .flatten()
+            .min()
+        else {
+            return false;
+        };
+        self.now = self.now.max(next);
+        while let Some(Reverse((t, ..))) = self.wire.peek()
+            && *t <= self.now
+        {
+            let Reverse((_, _, to_b, f)) = self.wire.pop().unwrap();
+            let dst = if to_b { &mut self.b } else { &mut self.a };
+            dst.receive(&f, self.now);
+        }
+        self.a.poll(self.now);
+        self.b.poll(self.now);
+        true
+    }
+
+    /// Run `app` before every event until it returns true or `limit` of
+    /// virtual time passes.
+    fn run_until(&mut self, limit: Duration, mut app: impl FnMut(&mut LossyNet) -> bool) -> bool {
+        let deadline = self.now + limit;
+        loop {
+            if app(self) {
+                self.launch();
+                return true;
+            }
+            if !self.step() || self.now > deadline {
+                return false;
+            }
+        }
+    }
+}
+
+/// One side of a bidirectional transfer: send `out`, then close; read to EOF.
+struct Peer {
+    h: Option<SocketHandle>,
+    out: Vec<u8>,
+    sent: usize,
+    closed: bool,
+    got: Vec<u8>,
+    eof: bool,
+}
+
+impl Peer {
+    fn new(h: Option<SocketHandle>, out: Vec<u8>) -> Peer {
+        Peer {
+            h,
+            out,
+            sent: 0,
+            closed: false,
+            got: Vec::new(),
+            eof: false,
+        }
+    }
+
+    fn drive(&mut self, i: &mut Interface, now: Instant) {
+        let Some(h) = self.h else { return };
+        if self.sent < self.out.len()
+            && let Ok(n) = i.tcp_send(h, &self.out[self.sent..], now)
+        {
+            self.sent += n;
+        }
+        if self.sent == self.out.len() && !self.closed {
+            i.tcp_close(h, now).unwrap();
+            self.closed = true;
+        }
+        let mut buf = [0u8; 8192];
+        while !self.eof {
+            match i.tcp_recv(h, &mut buf, now) {
+                Ok(0) => break,
+                Ok(n) => self.got.extend_from_slice(&buf[..n]),
+                Err(TcpError::Finished) => self.eof = true,
+                Err(e) => panic!("connection failed: {e}"),
+            }
+        }
+    }
+}
+
+fn pattern(seed: u64, len: usize) -> Vec<u8> {
+    (0..len as u64)
+        .map(|i| (i.wrapping_mul(31).wrapping_add(seed * 7) % 251) as u8)
+        .collect()
+}
+
+/// Connect A→B over an impaired link, send `len` bytes each way at once,
+/// close both sides, and check everything arrived intact and both
+/// connections are fully torn down after TIME-WAIT.
+fn lossy_bidirectional(seed: u64, faults: Faults, len: usize) -> (u64, u64) {
+    let mut net = LossyNet::new(seed, faults);
+    net.b.tcp_listen(80, 4).unwrap();
+    let ha = net
+        .a
+        .tcp_connect(SocketAddrV4::new(B_IP, 80), net.now)
+        .unwrap();
+    let mut a = Peer::new(Some(ha), pattern(seed, len));
+    let mut b = Peer::new(None, pattern(seed + 1, len));
+
+    let done = net.run_until(Duration::from_secs(1800), |n| {
+        if b.h.is_none() {
+            b.h = n.b.tcp_accept(80);
+        }
+        a.drive(&mut n.a, n.now);
+        b.drive(&mut n.b, n.now);
+        a.eof && b.eof && a.got.len() == len && b.got.len() == len
+    });
+    assert!(
+        done,
+        "seed {seed}: stalled at {:?}: A sent {} got {} {:?}; B {:?} sent {} got {} {:?}; wire {}",
+        net.now,
+        a.sent,
+        a.got.len(),
+        net.a.tcp_state(ha),
+        b.h,
+        b.sent,
+        b.got.len(),
+        b.h.and_then(|h| net.b.tcp_state(h)),
+        net.wire.len()
+    );
+    assert!(
+        a.got == b.out && b.got == a.out,
+        "seed {seed}: data corrupted"
+    );
+
+    net.a.tcp_release(ha, net.now);
+    net.b.tcp_release(b.h.unwrap(), net.now);
+    let gone = net.run_until(Duration::from_secs(600), |n| {
+        n.a.tcp_connection_count() == 0 && n.b.tcp_connection_count() == 0
+    });
+    assert!(gone, "seed {seed}: connections never torn down");
+    (net.sent, net.dropped)
+}
+
+#[test]
+fn lossy_link_many_seeds_bidirectional_transfer_and_close() {
+    let (mut sent, mut dropped) = (0, 0);
+    for seed in 0..40 {
+        let (s, d) = lossy_bidirectional(seed, BAD_LINK, 100_000);
+        sent += s;
+        dropped += d;
+    }
+    // Sanity check that the link really was lossy.
+    assert!(
+        dropped * 100 / sent >= 3,
+        "only {dropped}/{sent} frames dropped"
+    );
+}
+
+#[test]
+fn lossy_link_one_megabyte() {
+    lossy_bidirectional(1234, BAD_LINK, 1_000_000);
+}
+
+#[test]
+fn very_bad_link_still_delivers() {
+    let awful = Faults {
+        loss: 0.25,
+        dup: 0.10,
+        reorder: 0.30,
+        ..BAD_LINK
+    };
+    for seed in 100..110 {
+        lossy_bidirectional(seed, awful, 30_000);
+    }
+}
