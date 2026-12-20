@@ -14,8 +14,9 @@ use std::time::Instant;
 use ustack_wire::Error;
 use ustack_wire::arp::{self, ArpRepr, Operation};
 use ustack_wire::ethernet::{self, EtherType, Frame, MacAddr};
-use ustack_wire::icmp::IcmpRepr;
+use ustack_wire::icmp::{self, IcmpRepr};
 use ustack_wire::ipv4::{self, Ipv4Repr, Protocol};
+use ustack_wire::tcp::{Flags, SeqNum, TcpRepr};
 
 use crate::arp_cache::{ArpCache, Resolve};
 
@@ -43,6 +44,8 @@ pub struct Stats {
     /// IPv4 fragments (reassembly is not implemented).
     pub rx_fragments: u64,
     pub icmp_echo_replies: u64,
+    pub icmp_unreachable_sent: u64,
+    pub tcp_rst_sent: u64,
     /// Destination off-link and no gateway configured.
     pub tx_no_route: u64,
     pub arp_requests_sent: u64,
@@ -204,9 +207,21 @@ impl Interface {
             self.stats.rx_not_for_us += 1;
             return;
         }
+        let payload = packet.payload();
+        // RFC 792: an ICMP error quotes the IP header + first 8 payload bytes.
+        let quoted = &buf[..packet.header_len() + payload.len().min(8)];
         match ip.protocol {
-            Protocol::Icmp => self.receive_icmp(&ip, packet.payload(), now),
-            _ => self.stats.rx_unsupported += 1,
+            Protocol::Icmp => self.receive_icmp(&ip, payload, now),
+            Protocol::Tcp => self.receive_tcp(&ip, payload, now),
+            Protocol::Udp => {
+                // No UDP sockets: every port is closed.
+                self.stats.rx_unsupported += 1;
+                self.send_unreachable(&ip, quoted, icmp::unreachable::PORT, now);
+            }
+            Protocol::Unknown(_) => {
+                self.stats.rx_unsupported += 1;
+                self.send_unreachable(&ip, quoted, icmp::unreachable::PROTOCOL, now);
+            }
         }
     }
 
@@ -288,6 +303,71 @@ impl Interface {
         }
     }
 
+    fn send_unreachable(&mut self, ip: &Ipv4Repr, quoted: &[u8], code: u8, now: Instant) {
+        // RFC 1122 §3.2.2: never send ICMP errors to non-unicast sources.
+        if !is_unicast(ip.src) {
+            return;
+        }
+        let msg = IcmpRepr::DstUnreachable { code, data: quoted };
+        self.send_ipv4(
+            ip.src,
+            Protocol::Icmp,
+            msg.buffer_len(),
+            |b| msg.emit(b),
+            now,
+        );
+        self.stats.icmp_unreachable_sent += 1;
+    }
+
+    // ---- TCP -------------------------------------------------------------
+
+    /// No sockets exist yet (M2), so every segment hits a closed port and is
+    /// answered per RFC 9293 §3.10.7.1.
+    fn receive_tcp(&mut self, ip: &Ipv4Repr, payload: &[u8], now: Instant) {
+        let seg = match TcpRepr::parse(payload, ip.src, ip.dst) {
+            Ok(s) => s,
+            Err(Error::Checksum) => {
+                self.stats.rx_checksum += 1;
+                return;
+            }
+            Err(_) => {
+                self.stats.rx_malformed += 1;
+                return;
+            }
+        };
+        // Never answer a RST with a RST; never RST a non-unicast source.
+        if seg.flags.contains(Flags::RST) || !is_unicast(ip.src) {
+            return;
+        }
+        let (seq, ack) = match seg.ack {
+            // <SEQ=SEG.ACK><CTL=RST>
+            Some(ack) => (ack, None),
+            // <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>
+            None => (SeqNum(0), Some(seg.seq + seg.segment_len())),
+        };
+        let rst = TcpRepr {
+            src_port: seg.dst_port,
+            dst_port: seg.src_port,
+            seq,
+            ack,
+            flags: Flags::RST,
+            window: 0,
+            mss: None,
+            window_scale: None,
+            sack_permitted: false,
+            payload: &[],
+        };
+        let (src, dst) = (self.cfg.ip, ip.src);
+        self.send_ipv4(
+            dst,
+            Protocol::Tcp,
+            rst.buffer_len(),
+            |b| rst.emit(b, src, dst),
+            now,
+        );
+        self.stats.tcp_rst_sent += 1;
+    }
+
     // ---- Ethernet --------------------------------------------------------
 
     fn push_frame(&mut self, dst: MacAddr, ethertype: EtherType, payload: &[u8]) {
@@ -300,6 +380,10 @@ impl Interface {
         self.tx.push_back(buf);
         self.stats.tx_frames += 1;
     }
+}
+
+fn is_unicast(ip: Ipv4Addr) -> bool {
+    !ip.is_unspecified() && !ip.is_broadcast() && !ip.is_multicast()
 }
 
 /// Never learn broadcast/multicast MACs or unspecified/broadcast IPs.
@@ -584,5 +668,126 @@ pub(crate) mod tests {
         i.receive(&frag, now);
         assert_eq!(i.stats().rx_fragments, 1);
         assert!(i.poll_transmit().is_none());
+    }
+
+    fn learned() -> (Interface, Instant) {
+        let mut i = iface();
+        let now = Instant::now();
+        i.receive(&who_has_us(), now);
+        i.poll_transmit();
+        (i, now)
+    }
+
+    fn tcp_frame(seg: &TcpRepr) -> Vec<u8> {
+        let mut b = vec![0u8; seg.buffer_len()];
+        seg.emit(&mut b, PEER_IP, US_IP);
+        ipv4_frame(PEER_IP, US_IP, Protocol::Tcp, &b)
+    }
+
+    fn syn() -> TcpRepr<'static> {
+        TcpRepr {
+            src_port: 40000,
+            dst_port: 80,
+            seq: SeqNum(1000),
+            ack: None,
+            flags: Flags::SYN,
+            window: 64240,
+            mss: Some(1460),
+            window_scale: Some(7),
+            sack_permitted: true,
+            payload: &[],
+        }
+    }
+
+    /// Bytes of the next outgoing TCP segment (parse with `TcpRepr::parse`).
+    fn sent_tcp(i: &mut Interface) -> Vec<u8> {
+        let (_, ip, payload) = as_ipv4(&i.poll_transmit().expect("TCP segment"));
+        assert_eq!(
+            (ip.src, ip.dst, ip.protocol),
+            (US_IP, PEER_IP, Protocol::Tcp)
+        );
+        payload
+    }
+
+    #[test]
+    fn syn_to_closed_port_gets_rst_ack() {
+        let (mut i, now) = learned();
+        i.receive(&tcp_frame(&syn()), now);
+        let bytes = sent_tcp(&mut i);
+        let rst = TcpRepr::parse(&bytes, US_IP, PEER_IP).unwrap();
+        assert_eq!((rst.src_port, rst.dst_port), (80, 40000));
+        assert_eq!(rst.flags, Flags::RST);
+        assert_eq!(rst.seq, SeqNum(0));
+        assert_eq!(rst.ack, Some(SeqNum(1001))); // SYN consumes one
+    }
+
+    #[test]
+    fn ack_segment_gets_rst_with_seq_from_ack() {
+        let (mut i, now) = learned();
+        let seg = TcpRepr {
+            ack: Some(SeqNum(5555)),
+            flags: Flags::PSH,
+            mss: None,
+            window_scale: None,
+            sack_permitted: false,
+            payload: b"GET / HTTP/1.1\r\n",
+            ..syn()
+        };
+        i.receive(&tcp_frame(&seg), now);
+        let bytes = sent_tcp(&mut i);
+        let rst = TcpRepr::parse(&bytes, US_IP, PEER_IP).unwrap();
+        assert_eq!(
+            (rst.seq, rst.ack, rst.flags),
+            (SeqNum(5555), None, Flags::RST)
+        );
+    }
+
+    #[test]
+    fn never_rsts_a_rst() {
+        let (mut i, now) = learned();
+        let seg = TcpRepr {
+            flags: Flags::RST,
+            ..syn()
+        };
+        i.receive(&tcp_frame(&seg), now);
+        assert!(i.poll_transmit().is_none());
+    }
+
+    #[test]
+    fn udp_gets_port_unreachable_quoting_header() {
+        let (mut i, now) = learned();
+        let udp = [
+            0x9c, 0x40, 0x00, 0x35, 0x00, 0x0c, 0x00, 0x00, b'd', b'n', b's', b'!',
+        ];
+        let frame = ipv4_frame(PEER_IP, US_IP, Protocol::Udp, &udp);
+        i.receive(&frame, now);
+
+        let (_, ip, payload) = as_ipv4(&i.poll_transmit().unwrap());
+        assert_eq!(ip.protocol, Protocol::Icmp);
+        let original = &frame[ethernet::HEADER_LEN..ethernet::HEADER_LEN + 20 + 8];
+        assert_eq!(
+            IcmpRepr::parse(&payload).unwrap(),
+            IcmpRepr::DstUnreachable {
+                code: icmp::unreachable::PORT,
+                data: original
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_protocol_gets_protocol_unreachable() {
+        let (mut i, now) = learned();
+        i.receive(
+            &ipv4_frame(PEER_IP, US_IP, Protocol::Unknown(253), &[1, 2, 3]),
+            now,
+        );
+        let (_, _, payload) = as_ipv4(&i.poll_transmit().unwrap());
+        assert!(matches!(
+            IcmpRepr::parse(&payload).unwrap(),
+            IcmpRepr::DstUnreachable {
+                code: icmp::unreachable::PROTOCOL,
+                ..
+            }
+        ));
     }
 }
