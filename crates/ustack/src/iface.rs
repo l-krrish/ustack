@@ -11,10 +11,13 @@ use std::collections::VecDeque;
 use std::net::Ipv4Addr;
 use std::time::Instant;
 
+use ustack_wire::Error;
 use ustack_wire::arp::{self, ArpRepr, Operation};
 use ustack_wire::ethernet::{self, EtherType, Frame, MacAddr};
+use ustack_wire::icmp::IcmpRepr;
+use ustack_wire::ipv4::{self, Ipv4Repr, Protocol};
 
-use crate::arp_cache::ArpCache;
+use crate::arp_cache::{ArpCache, Resolve};
 
 /// Static configuration of the interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +39,12 @@ pub struct Stats {
     pub rx_malformed: u64,
     /// Ethertype/protocol we do not handle.
     pub rx_unsupported: u64,
+    pub rx_checksum: u64,
+    /// IPv4 fragments (reassembly is not implemented).
+    pub rx_fragments: u64,
+    pub icmp_echo_replies: u64,
+    /// Destination off-link and no gateway configured.
+    pub tx_no_route: u64,
     pub arp_requests_sent: u64,
     pub arp_replies_sent: u64,
     /// Outgoing packets dropped because ARP never resolved or the queue was full.
@@ -82,6 +91,7 @@ impl Interface {
         }
         match frame.ethertype() {
             EtherType::Arp => self.receive_arp(frame.payload(), now),
+            EtherType::Ipv4 => self.receive_ipv4(frame.payload(), now),
             _ => self.stats.rx_unsupported += 1,
         }
     }
@@ -168,6 +178,116 @@ impl Interface {
         self.push_frame(dst, EtherType::Arp, &body);
     }
 
+    // ---- IPv4 ------------------------------------------------------------
+
+    fn receive_ipv4(&mut self, buf: &[u8], now: Instant) {
+        let Ok(packet) = ipv4::Packet::new_checked(buf) else {
+            self.stats.rx_malformed += 1;
+            return;
+        };
+        let ip = match Ipv4Repr::parse(&packet) {
+            Ok(r) => r,
+            Err(Error::Checksum) => {
+                self.stats.rx_checksum += 1;
+                return;
+            }
+            Err(Error::Unsupported) => {
+                self.stats.rx_fragments += 1;
+                return;
+            }
+            Err(_) => {
+                self.stats.rx_malformed += 1;
+                return;
+            }
+        };
+        if ip.dst != self.cfg.ip {
+            self.stats.rx_not_for_us += 1;
+            return;
+        }
+        match ip.protocol {
+            Protocol::Icmp => self.receive_icmp(&ip, packet.payload(), now),
+            _ => self.stats.rx_unsupported += 1,
+        }
+    }
+
+    /// Build an IPv4 packet to `dst` whose `payload_len`-byte payload is
+    /// written by `fill`, then route it: on-link or via the gateway, resolving
+    /// the next hop with ARP (parking the packet on a miss).
+    fn send_ipv4(
+        &mut self,
+        dst: Ipv4Addr,
+        protocol: Protocol,
+        payload_len: usize,
+        fill: impl FnOnce(&mut [u8]),
+        now: Instant,
+    ) {
+        let Some(next_hop) = self.next_hop(dst) else {
+            self.stats.tx_no_route += 1;
+            return;
+        };
+        let repr = Ipv4Repr {
+            src: self.cfg.ip,
+            dst,
+            protocol,
+            payload_len,
+            ttl: ipv4::DEFAULT_TTL,
+        };
+        let mut packet = vec![0u8; repr.total_len()];
+        repr.emit(&mut packet);
+        fill(&mut packet[repr.header_len()..]);
+
+        match self.arp.resolve_or_park(next_hop, packet, now) {
+            (Resolve::Hit(mac), Some(packet)) => self.push_frame(mac, EtherType::Ipv4, &packet),
+            (Resolve::SendRequest, _) => self.send_arp_request(next_hop),
+            (Resolve::Dropped, _) => self.stats.tx_unresolved += 1,
+            _ => {} // Waiting: an ARP request is already outstanding
+        }
+    }
+
+    fn next_hop(&self, dst: Ipv4Addr) -> Option<Ipv4Addr> {
+        if self.on_link(dst) {
+            Some(dst)
+        } else {
+            self.cfg.gateway
+        }
+    }
+
+    fn on_link(&self, addr: Ipv4Addr) -> bool {
+        let mask = u32::MAX
+            .checked_shl(32 - self.cfg.prefix_len as u32)
+            .unwrap_or(0);
+        u32::from(addr) & mask == u32::from(self.cfg.ip) & mask
+    }
+
+    // ---- ICMP ------------------------------------------------------------
+
+    fn receive_icmp(&mut self, ip: &Ipv4Repr, payload: &[u8], now: Instant) {
+        match IcmpRepr::parse(payload) {
+            Ok(IcmpRepr::EchoRequest {
+                ident,
+                seq_no,
+                data,
+            }) => {
+                let reply = IcmpRepr::EchoReply {
+                    ident,
+                    seq_no,
+                    data,
+                };
+                self.send_ipv4(
+                    ip.src,
+                    Protocol::Icmp,
+                    reply.buffer_len(),
+                    |b| reply.emit(b),
+                    now,
+                );
+                self.stats.icmp_echo_replies += 1;
+            }
+            Ok(_) => {} // replies and errors: nothing listens for them yet
+            Err(Error::Checksum) => self.stats.rx_checksum += 1,
+            Err(_) => self.stats.rx_malformed += 1,
+        }
+    }
+
     // ---- Ethernet --------------------------------------------------------
 
     fn push_frame(&mut self, dst: MacAddr, ethertype: EtherType, payload: &[u8]) {
@@ -251,6 +371,40 @@ pub(crate) mod tests {
         )
     }
 
+    pub fn ipv4_frame(src: Ipv4Addr, dst: Ipv4Addr, proto: Protocol, payload: &[u8]) -> Vec<u8> {
+        let repr = Ipv4Repr {
+            src,
+            dst,
+            protocol: proto,
+            payload_len: payload.len(),
+            ttl: 64,
+        };
+        let mut p = vec![0u8; repr.total_len()];
+        repr.emit(&mut p);
+        p[repr.header_len()..].copy_from_slice(payload);
+        eth(US_MAC, PEER_MAC, EtherType::Ipv4, &p)
+    }
+
+    pub fn ping(seq_no: u16) -> Vec<u8> {
+        let r = IcmpRepr::EchoRequest {
+            ident: 0xbeef,
+            seq_no,
+            data: b"abcdefgh",
+        };
+        let mut b = vec![0u8; r.buffer_len()];
+        r.emit(&mut b);
+        ipv4_frame(PEER_IP, US_IP, Protocol::Icmp, &b)
+    }
+
+    /// Parse an outgoing frame as IPv4, returning (eth dst, header, payload).
+    pub fn as_ipv4(frame: &[u8]) -> (MacAddr, Ipv4Repr, Vec<u8>) {
+        let f = Frame::new_checked(frame).unwrap();
+        assert_eq!(f.ethertype(), EtherType::Ipv4);
+        let p = ipv4::Packet::new_checked(f.payload()).unwrap();
+        let r = Ipv4Repr::parse(&p).expect("valid IPv4 header + checksum");
+        (f.dst(), r, p.payload().to_vec())
+    }
+
     #[test]
     fn answers_arp_request_for_us_and_learns_sender() {
         let mut i = iface();
@@ -305,5 +459,130 @@ pub(crate) mod tests {
         );
         i.receive(&f, Instant::now());
         assert!(!i.arp.contains(PEER_IP));
+    }
+
+    #[test]
+    fn answers_ping_after_arp() {
+        let mut i = iface();
+        let now = Instant::now();
+        i.receive(&who_has_us(), now);
+        i.poll_transmit(); // ARP reply
+
+        i.receive(&ping(7), now);
+        let (dst, ip, payload) = as_ipv4(&i.poll_transmit().expect("echo reply"));
+        assert_eq!(dst, PEER_MAC);
+        assert_eq!(
+            (ip.src, ip.dst, ip.protocol),
+            (US_IP, PEER_IP, Protocol::Icmp)
+        );
+        assert_eq!(
+            IcmpRepr::parse(&payload).unwrap(),
+            IcmpRepr::EchoReply {
+                ident: 0xbeef,
+                seq_no: 7,
+                data: b"abcdefgh"
+            }
+        );
+        assert_eq!(i.stats().icmp_echo_replies, 1);
+    }
+
+    #[test]
+    fn ping_from_unknown_host_resolves_then_replies() {
+        let mut i = iface();
+        let now = Instant::now();
+        i.receive(&ping(1), now);
+
+        // Reply is parked; we ask who PEER_IP is first.
+        let out = i.poll_transmit().expect("ARP request");
+        let (f, req) = as_arp(&out);
+        assert!(f.dst().is_broadcast());
+        assert_eq!((req.op, req.target_ip), (Operation::Request, PEER_IP));
+        assert!(i.poll_transmit().is_none());
+        assert!(i.poll_at().is_some());
+
+        // Peer answers; the parked echo reply goes out.
+        i.receive(
+            &arp_frame(
+                Operation::Reply,
+                (PEER_MAC, PEER_IP),
+                (US_MAC, US_IP),
+                US_MAC,
+            ),
+            now,
+        );
+        let (dst, ip, _) = as_ipv4(&i.poll_transmit().expect("parked echo reply"));
+        assert_eq!((dst, ip.dst), (PEER_MAC, PEER_IP));
+        assert!(i.poll_at().is_none());
+    }
+
+    #[test]
+    fn arp_retry_fires_from_poll_at() {
+        let mut i = iface();
+        let now = Instant::now();
+        i.receive(&ping(1), now);
+        i.poll_transmit();
+
+        let due = i.poll_at().unwrap();
+        i.poll(due - std::time::Duration::from_millis(1));
+        assert!(i.poll_transmit().is_none());
+        i.poll(due);
+        let (_, req) = as_arp(&i.poll_transmit().expect("retried ARP request"));
+        assert_eq!(req.target_ip, PEER_IP);
+        assert_eq!(i.stats().arp_requests_sent, 2);
+    }
+
+    #[test]
+    fn off_link_goes_via_gateway() {
+        let mut i = iface();
+        let now = Instant::now();
+        i.receive(&who_has_us(), now); // learn the gateway (PEER)
+        i.poll_transmit();
+
+        let far = Ipv4Addr::new(1, 1, 1, 1);
+        i.send_ipv4(far, Protocol::Icmp, 0, |_| {}, now);
+        let (dst, ip, _) = as_ipv4(&i.poll_transmit().unwrap());
+        assert_eq!(dst, PEER_MAC); // gateway's MAC
+        assert_eq!(ip.dst, far); // but the final IP destination
+
+        i.cfg.gateway = None;
+        i.send_ipv4(far, Protocol::Icmp, 0, |_| {}, now);
+        assert!(i.poll_transmit().is_none());
+        assert_eq!(i.stats().tx_no_route, 1);
+    }
+
+    #[test]
+    fn drops_corrupted_ipv4_and_icmp() {
+        let mut i = iface();
+        let now = Instant::now();
+        let mut bad_ip = ping(1);
+        bad_ip[ethernet::HEADER_LEN + 8] ^= 1; // TTL, header checksum now wrong
+        i.receive(&bad_ip, now);
+        let mut bad_icmp = ping(2);
+        let last = bad_icmp.len() - 1;
+        bad_icmp[last] ^= 0xff; // echo data, ICMP checksum now wrong
+        i.receive(&bad_icmp, now);
+        assert!(i.poll_transmit().is_none());
+        assert_eq!(i.stats().rx_checksum, 2);
+    }
+
+    #[test]
+    fn drops_ipv4_for_other_hosts_and_fragments() {
+        let mut i = iface();
+        let now = Instant::now();
+        i.receive(
+            &ipv4_frame(PEER_IP, Ipv4Addr::new(10, 0, 0, 3), Protocol::Icmp, &[0; 8]),
+            now,
+        );
+        assert_eq!(i.stats().rx_not_for_us, 1);
+
+        let mut frag = ping(1);
+        let ip = &mut frag[ethernet::HEADER_LEN..];
+        ip[6] = 0x20; // MF set, DF clear
+        ip[10..12].fill(0);
+        let c = ustack_wire::checksum::checksum(&ip[..20]);
+        ip[10..12].copy_from_slice(&c.to_be_bytes());
+        i.receive(&frag, now);
+        assert_eq!(i.stats().rx_fragments, 1);
+        assert!(i.poll_transmit().is_none());
     }
 }
