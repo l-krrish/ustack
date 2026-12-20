@@ -790,4 +790,46 @@ pub(crate) mod tests {
             }
         ));
     }
+
+    /// Cheap deterministic fuzzing: random frames and single-byte mutations
+    /// of valid ones must never panic. (Real fuzzing with cargo-fuzz is M6.)
+    #[test]
+    fn random_and_mutated_frames_never_panic() {
+        let mut rng = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let seeds = [who_has_us(), ping(1), tcp_frame(&syn())];
+        let (mut i, mut now) = learned();
+        for round in 0..200_000u32 {
+            let frame = if round % 2 == 0 {
+                let len = (next() % 120) as usize;
+                let mut f: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+                if f.len() >= 14 {
+                    f[..6].copy_from_slice(&US_MAC.0); // get past the MAC filter
+                    f[12] = 0x08; // IPv4 (0x0800) or ARP (0x0806)
+                    f[13] = if next() % 2 == 0 { 0x00 } else { 0x06 };
+                }
+                f
+            } else {
+                let mut f = seeds[(next() % 3) as usize].clone();
+                let at = (next() as usize) % f.len();
+                f[at] = next() as u8;
+                if next() % 4 == 0 {
+                    f.truncate((next() as usize) % (f.len() + 1));
+                }
+                f
+            };
+            i.receive(&frame, now);
+            while i.poll_transmit().is_some() {}
+            if round % 1000 == 0 {
+                now += std::time::Duration::from_secs(1);
+                i.poll(now);
+            }
+        }
+        assert_eq!(i.stats().rx_frames, 200_001);
+    }
 }
