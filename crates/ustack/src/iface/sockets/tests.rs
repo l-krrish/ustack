@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::iface::Config;
+use crate::tcp::cc::Algorithm;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 use ustack_wire::ethernet::MacAddr;
@@ -311,6 +312,10 @@ struct Faults {
     reorder: f64,
     delay: Duration,
     jitter: Duration,
+    /// Bottleneck rate in bytes/s per direction (None = infinitely fast).
+    rate: Option<f64>,
+    /// Drop-tail queue in front of the bottleneck, in full-size packets.
+    queue_pkts: usize,
 }
 
 const BAD_LINK: Faults = Faults {
@@ -319,6 +324,8 @@ const BAD_LINK: Faults = Faults {
     reorder: 0.10,
     delay: Duration::from_millis(10),
     jitter: Duration::from_millis(30),
+    rate: None,
+    queue_pkts: 0,
 };
 
 /// A frame on the wire: (arrival time, tiebreak, to_b, bytes).
@@ -336,6 +343,9 @@ struct LossyNet {
     seq: u64,
     sent: u64,
     dropped: u64,
+    /// When each direction's bottleneck finishes its current backlog (to A, to B).
+    busy_until: [Instant; 2],
+    queue_drops: u64,
 }
 
 impl LossyNet {
@@ -351,6 +361,8 @@ impl LossyNet {
             seq: 0,
             sent: 0,
             dropped: 0,
+            busy_until: [now; 2],
+            queue_drops: 0,
         }
     }
 
@@ -376,9 +388,24 @@ impl LossyNet {
                 self.dropped += 1;
                 continue;
             }
+            // Bottleneck: serialize at `rate` behind a drop-tail queue.
+            let mut depart = self.now;
+            if let Some(rate) = self.faults.rate {
+                let dir = to_b as usize;
+                let start = self.busy_until[dir].max(self.now);
+                let backlog = start.saturating_duration_since(self.now);
+                let capacity =
+                    Duration::from_secs_f64(self.faults.queue_pkts as f64 * 1514.0 / rate);
+                if backlog > capacity {
+                    self.queue_drops += 1;
+                    continue;
+                }
+                depart = start + Duration::from_secs_f64(f.len() as f64 / rate);
+                self.busy_until[dir] = depart;
+            }
             let copies = if self.rand() < self.faults.dup { 2 } else { 1 };
             for _ in 0..copies {
-                let mut d = self.faults.delay;
+                let mut d = depart.saturating_duration_since(self.now) + self.faults.delay;
                 if self.rand() < self.faults.reorder {
                     d += self.faults.jitter.mul_f64(self.rand());
                 }
@@ -468,7 +495,13 @@ impl Peer {
                 Ok(0) => break,
                 Ok(n) => self.got.extend_from_slice(&buf[..n]),
                 Err(TcpError::Finished) => self.eof = true,
-                Err(e) => panic!("connection failed: {e}"),
+                Err(e) => panic!(
+                    "connection failed: {e} (timeouts {:?}, state {:?}, sent {}, got {})",
+                    i.tcp_inspect(h, |t| (t.timeouts(), t.fast_retransmits())),
+                    i.tcp_state(h),
+                    self.sent,
+                    self.got.len()
+                ),
             }
         }
     }
@@ -558,5 +591,135 @@ fn very_bad_link_still_delivers() {
     };
     for seed in 100..110 {
         lossy_bidirectional(seed, awful, 30_000);
+    }
+}
+
+// ---- congestion control on a bottleneck (M5) ----------------------------------
+
+const BOTTLENECK: Faults = Faults {
+    loss: 0.0,
+    dup: 0.0,
+    reorder: 0.0,
+    delay: Duration::from_millis(10),
+    jitter: Duration::ZERO,
+    rate: Some(1_250_000.0), // 10 Mbit/s
+    queue_pkts: 30,
+};
+
+struct BottleneckRun {
+    goodput: f64,
+    queue_drops: u64,
+    fast_retransmits: u32,
+    timeouts: u32,
+}
+
+/// Send `len` bytes A→B through `faults` with `algo`; goodput in bytes/s.
+fn bottleneck_transfer(
+    algo: Algorithm,
+    faults: Faults,
+    seed: u64,
+    len: usize,
+    limit: Duration,
+) -> BottleneckRun {
+    let mut net = LossyNet::new(seed, faults);
+    net.a.set_congestion_control(algo);
+    net.b.set_congestion_control(algo);
+    net.b.tcp_listen(80, 4).unwrap();
+    let start = net.now;
+    let ha = net
+        .a
+        .tcp_connect(SocketAddrV4::new(B_IP, 80), net.now)
+        .unwrap();
+    let mut a = Peer::new(Some(ha), pattern(seed, len));
+    let mut b = Peer::new(None, Vec::new());
+    let done = net.run_until(limit, |n| {
+        if b.h.is_none() {
+            b.h = n.b.tcp_accept(80);
+        }
+        a.drive(&mut n.a, n.now);
+        b.drive(&mut n.b, n.now);
+        b.got.len() == len
+    });
+    assert!(
+        done || algo == Algorithm::None,
+        "{algo:?} seed {seed}: stalled at {} of {len} bytes",
+        b.got.len()
+    );
+    assert!(a.out.starts_with(&b.got), "{algo:?} seed {seed}: corrupted");
+    let secs = (net.now - start).as_secs_f64();
+    let (fast_retransmits, timeouts) = net
+        .a
+        .tcp_inspect(ha, |t| (t.fast_retransmits(), t.timeouts()))
+        .unwrap_or((0, 0));
+    BottleneckRun {
+        goodput: b.got.len() as f64 / secs,
+        queue_drops: net.queue_drops,
+        fast_retransmits,
+        timeouts,
+    }
+}
+
+const LINK_RATE: f64 = 1_250_000.0;
+
+#[test]
+fn congestion_control_fills_a_bottleneck() {
+    // 10 Mbit/s, 20 ms RTT, 30-packet drop-tail queue (~1.8 BDP).
+    for (algo, min_share) in [(Algorithm::Reno, 0.85), (Algorithm::Cubic, 0.70)] {
+        let r = bottleneck_transfer(algo, BOTTLENECK, 1, 6_000_000, Duration::from_secs(120));
+        let share = r.goodput / LINK_RATE;
+        assert!(
+            share >= min_share,
+            "{algo:?}: {:.0}% of the link ({} queue drops, {} fast retransmits, {} timeouts)",
+            share * 100.0,
+            r.queue_drops,
+            r.fast_retransmits,
+            r.timeouts
+        );
+        assert!(
+            r.fast_retransmits > 0,
+            "{algo:?}: losses were repaired by fast retransmit"
+        );
+    }
+}
+
+#[test]
+fn without_congestion_control_a_bottleneck_collapses() {
+    let r = bottleneck_transfer(
+        Algorithm::None,
+        BOTTLENECK,
+        1,
+        500_000,
+        Duration::from_secs(30),
+    );
+    assert!(
+        r.goodput < 0.2 * LINK_RATE,
+        "no CC got {:.0}% of the link",
+        100.0 * r.goodput / LINK_RATE
+    );
+    assert!(
+        r.queue_drops > 200,
+        "it floods the queue ({} drops)",
+        r.queue_drops
+    );
+}
+
+#[test]
+fn congestion_control_survives_random_loss_on_a_bottleneck() {
+    let lossy_bottleneck = Faults {
+        loss: 0.01,
+        reorder: 0.05,
+        jitter: Duration::from_millis(5),
+        ..BOTTLENECK
+    };
+    for algo in [Algorithm::Reno, Algorithm::Cubic] {
+        for seed in 0..5 {
+            bottleneck_transfer(
+                algo,
+                lossy_bottleneck,
+                seed,
+                1_000_000,
+                Duration::from_secs(300),
+            );
+        }
     }
 }
