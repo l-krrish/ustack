@@ -4,10 +4,11 @@ An async TCP/IP stack written from scratch in Rust that runs in userspace on a L
 device. It handles Ethernet, ARP, IPv4, ICMP and TCP itself, with a sans-IO protocol core,
 a Tokio driver, and async `TcpListener` / `TcpStream` types that work like `tokio::net`.
 
-> Status: **M5 done**. Real TCP (all 11 states, RFC 6298 retransmission, reassembly,
+> Status: **M6 done**. Real TCP (all 11 states, RFC 6298 retransmission, reassembly,
 > window scaling) with congestion control (Reno, CUBIC), SACK and SACK-based fast
 > recovery, behind an async socket API. On the same lossy link, ustack's sender keeps
-> pace with Linux running the same algorithm. Next: hardening, fuzzing and benchmarks (M6).
+> pace with Linux running the same algorithm. Fuzzed with libFuzzer and checked by
+> model-based property tests that assert TCB invariants after every event.
 
 ```rust
 let stack = Stack::new(Tap::open("tap0")?, Config::from_cidr("10.0.0.2/24", None)?);
@@ -27,6 +28,8 @@ loop {
 | `crates/ustack/src/stack.rs`, `socket.rs` | `Stack` (core behind a mutex, background driver task, precise wakeups) and async `TcpListener` / `TcpStream`. |
 | `crates/ustack/src/device.rs`, `tap.rs` | The `Device` trait: Linux TAP, or an in-memory pair for tests. |
 | `crates/ustack/src/impair.rs` | Optional loss/delay/reordering in the driver (`USTACK_IMPAIR`). |
+| `crates/ustack/benches` | Criterion benchmarks with pprof flamegraphs. |
+| `fuzz/` | libFuzzer targets (`cargo fuzz`). |
 
 ## Try it
 ```sh
@@ -64,6 +67,21 @@ kernel/user boundary twice. The kernel server sets `TCP_NODELAY`, since ustack h
 Absolute numbers vary a lot on this shared VM (the same ustack build measured 26–62k
 requests/s at different times), so compare columns, not runs.
 
+### CPU cost of the stack itself
+`cargo bench -p ustack --bench stack` pushes 4 MiB between two full stacks in memory (no TAP,
+no kernel), so it measures only ustack's own work. Profiling it with pprof found receive
+copying out of its buffer one byte at a time and SipHash on every frame:
+
+| | M5 | M6 |
+|---|---|---|
+| In-memory bulk transfer (both stacks) | 744 MiB/s | 1.71 GiB/s |
+| Server user CPU, 5 × 100 MB uploads over TAP | 1.17 s | 0.92 s |
+
+Over TAP, wall-clock numbers don't move (requests/s and 100 MB transfer times are the same
+within noise), because per-packet syscalls and the kernel's side dominate. Flamegraphs:
+[before](docs/flamegraphs/bulk-before.svg), [after](docs/flamegraphs/bulk-after.svg).
+Checksums, `memcpy` and one allocation per segment make up most of what is left.
+
 ## Congestion control
 ustack implements Reno (RFC 5681) and CUBIC (RFC 9438, the default) with a 10-segment initial
 window, SACK (RFC 2018), SACK-based loss recovery (RFC 6675-style) with NewReno partial ACKs
@@ -95,12 +113,49 @@ nc -N 10.0.0.2 7 < in.bin > out.bin && cmp in.bin out.bin && echo identical
 Or impair the kernel's side with netem:
 `sudo tc qdisc add dev tap0 root netem loss 5% delay 20ms reorder 10%`.
 
+## Fuzzing and property tests
+Three libFuzzer targets live in `fuzz/`:
+
+| Target | What it feeds | 10-minute run |
+|---|---|---|
+| `wire_parse` | Arbitrary bytes to every parser; anything that parses must re-emit identically | 561M execs, clean |
+| `tcb_ops` | One TCB driven by structured segments, sends, receives, closes and timer firings; invariants checked after every step | 9.5M execs, clean |
+| `iface_frames` | A whole `Interface` fed valid, checksummed frames plus app calls and ticks | 1.7M execs, clean |
+
+```sh
+cd fuzz && cargo +nightly fuzz run tcb_ops
+```
+
+`iface/sockets/proptests.rs` runs two complete stacks against each other under random
+interleavings of application calls (send, recv, close, abort) and network events (deliver,
+drop, duplicate, reorder, time passing). After every event it checks each TCB's invariants
+(sequence-space ordering, buffer and window bounds, timers present when needed, SACK
+scoreboard sanity), the socket table's index, and that each side has only ever received a
+prefix of what the other sent. Every state transition must be legal per RFC 9293. Then the
+network heals, and unless someone aborted, every byte must arrive in order with a clean EOF
+on both sides. Shrinking turns any failure into a short, readable action list.
+
+They found four real bugs, each now covered by a regression test:
+- A peer advertising an MSS of 1 with SACK made `mss - sack_option_len` wrap, so ustack
+  emitted a 4 GB "segment". The peer MSS is now clamped to 88 bytes, as in Linux.
+- A window-scale option above 14 overflowed a shift (a panic in debug builds, a garbage
+  send window in release). It is now clamped to 14, as RFC 7323 requires.
+- After an abort, a duplicated SYN could open a new connection on the same 4-tuple, and a
+  later call on the old, unreleased handle removed the new connection from the lookup table.
+- A stale and a fresh connection on the same 4-tuple could ACK each other's out-of-window
+  ACKs forever. ACKs sent in answer to invalid zero-length segments are now rate-limited
+  to one per 500 ms per connection (Linux `tcp_invalid_ratelimit`, RFC 5961 §7).
+
 ## Develop
 ```sh
 cargo test
+PROPTEST_CASES=100000 cargo test --release -p ustack --lib proptests
+cargo bench -p ustack --bench stack -- --profile-time 10    # + flamegraphs under target/criterion
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all
 ```
 Tests run without root or TAP: unit tests per TCP transition and per congestion-control
 mechanism, a seeded simulator on virtual time (random loss, duplication, reordering, and a
-rate-limited bottleneck queue), and async API tests over in-memory devices.
+rate-limited bottleneck queue) that checks every TCB's invariants on every step, property
+tests, and async API tests over in-memory devices. CI also runs 2,000 property cases and
+60 seconds of each fuzz target.

@@ -1333,3 +1333,23 @@ fn acks_to_invalid_empty_segments_are_rate_limited() {
         "answered again after the interval"
     );
 }
+
+#[test]
+fn copy_out_matches_byte_iteration_across_the_ring_seam() {
+    // Build deques whose contents wrap around their buffer.
+    for front in 0..20 {
+        let mut d: VecDeque<u8> = VecDeque::with_capacity(16);
+        d.extend(0..16u8);
+        d.drain(..front.min(16));
+        d.extend(100..100 + front as u8);
+        for off in 0..=d.len() {
+            for n in 0..=d.len() - off {
+                let mut got = vec![0u8; n];
+                super::copy_out(&d, off, &mut got);
+                let want: Vec<u8> = d.range(off..off + n).copied().collect();
+                assert_eq!(got, want, "front={front} off={off} n={n}");
+                assert_eq!(super::slice_of(&d, off, n), want);
+            }
+        }
+    }
+}

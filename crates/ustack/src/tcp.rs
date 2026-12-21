@@ -582,9 +582,8 @@ impl Tcb {
     /// Read received data into `buf`.
     pub fn recv(&mut self, buf: &mut [u8], now: Instant) -> usize {
         let n = buf.len().min(self.recv_buf.len());
-        for (dst, src) in buf.iter_mut().zip(self.recv_buf.drain(..n)) {
-            *dst = src;
-        }
+        copy_out(&self.recv_buf, 0, &mut buf[..n]);
+        self.recv_buf.drain(..n);
         // Explicit window update, like Linux: only when our advertised window
         // has fallen below half its maximum and can now grow by a useful
         // amount (receiver SWS avoidance). Otherwise the next ACK carries it.
@@ -978,7 +977,7 @@ impl Tcb {
                 self.snd_nxt = self.snd_una;
                 if !self.send_buf.is_empty() {
                     let n = self.send_buf.len().min(self.data_room() as usize);
-                    let payload: Vec<u8> = self.send_buf.range(..n).copied().collect();
+                    let payload = slice_of(&self.send_buf, 0, n);
                     let flags = if n == self.send_buf.len() {
                         Flags::PSH
                     } else {
@@ -1233,7 +1232,7 @@ impl Tcb {
         if start < data_end {
             let n = n.min(data_end.diff(start) as u32) as usize;
             let off = start.diff(self.snd_una) as usize;
-            let payload: Vec<u8> = self.send_buf.range(off..off + n).copied().collect();
+            let payload = slice_of(&self.send_buf, off, n);
             let flags = if start + n == data_end {
                 Flags::PSH
             } else {
@@ -1465,7 +1464,7 @@ impl Tcb {
                     break;
                 }
                 let off = in_flight as usize;
-                let payload: Vec<u8> = self.send_buf.range(off..off + n).copied().collect();
+                let payload = slice_of(&self.send_buf, off, n);
                 let flags = if n as u32 == unsent {
                     Flags::PSH
                 } else {
@@ -1509,3 +1508,30 @@ pub mod cc;
 
 #[cfg(test)]
 mod tests;
+
+/// Copy `dst.len()` bytes starting at `off` out of a ring buffer, as at most
+/// two memcpys (a `VecDeque` holds its bytes in up to two slices).
+fn copy_out(src: &VecDeque<u8>, off: usize, dst: &mut [u8]) {
+    let (a, b) = src.as_slices();
+    if off >= a.len() {
+        let off = off - a.len();
+        dst.copy_from_slice(&b[off..off + dst.len()]);
+    } else {
+        let from_a = (a.len() - off).min(dst.len());
+        dst[..from_a].copy_from_slice(&a[off..off + from_a]);
+        let rest = dst.len() - from_a;
+        dst[from_a..].copy_from_slice(&b[..rest]);
+    }
+}
+
+fn slice_of(src: &VecDeque<u8>, off: usize, n: usize) -> Vec<u8> {
+    let (a, b) = src.as_slices();
+    let mut v = Vec::with_capacity(n);
+    if off < a.len() {
+        v.extend_from_slice(&a[off..a.len().min(off + n)]);
+    }
+    let rest = n - v.len();
+    let b_off = off.saturating_sub(a.len());
+    v.extend_from_slice(&b[b_off..b_off + rest]);
+    v
+}

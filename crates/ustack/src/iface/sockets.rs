@@ -76,7 +76,9 @@ struct Listener {
 
 #[derive(Debug, Default)]
 pub(super) struct TcpTable {
-    conns: HashMap<SocketHandle, Conn>,
+    // Keyed by our own handles, so a fast non-keyed hash is safe here.
+    // (`by_tuple` keeps SipHash: remote peers choose those keys.)
+    conns: HashMap<SocketHandle, Conn, HandleHash>,
     /// Live (non-CLOSED) connections by (local, remote).
     by_tuple: HashMap<(SocketAddrV4, SocketAddrV4), SocketHandle>,
     listeners: HashMap<u16, Listener>,
@@ -492,6 +494,35 @@ impl Interface {
             }
         }
         Err(TcpError::NoPorts)
+    }
+}
+
+/// Hasher for [`SocketHandle`]s: handles are small sequential integers we
+/// assign, so one multiply (Fibonacci hashing) spreads them well.
+#[derive(Default, Clone, Copy)]
+struct HandleHash;
+
+impl std::hash::BuildHasher for HandleHash {
+    type Hasher = HandleHasher;
+    fn build_hasher(&self) -> HandleHasher {
+        HandleHasher(0)
+    }
+}
+
+#[derive(Default)]
+struct HandleHasher(u64);
+
+impl std::hash::Hasher for HandleHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ b as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.0 = (self.0 ^ n as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     }
 }
 

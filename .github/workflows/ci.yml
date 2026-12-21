@@ -32,5 +32,5 @@ jobs:
         working-directory: fuzz
         run: |
           for t in wire_parse tcb_ops iface_frames; do
-            cargo fuzz run "$t" -- -max_total_time=60
+            cargo fuzz run --target x86_64-unknown-linux-gnu "$t" -- -max_total_time=60
           done

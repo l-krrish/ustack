@@ -13,5 +13,11 @@ libc.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+criterion = { version = "0.5", default-features = false }
+pprof = { version = "0.15", features = ["flamegraph", "criterion"] }
 proptest = "1.12.0"
 tracing-subscriber.workspace = true
+
+[[bench]]
+name = "stack"
+harness = false
