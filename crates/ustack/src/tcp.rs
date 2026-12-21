@@ -8,17 +8,19 @@
 //! Implemented: connection management in all 11 states (M2); retransmission
 //! with RFC 6298 RTO estimation, Karn's algorithm and backoff; out-of-order
 //! reassembly; zero-window probing; delayed ACKs; receiver SWS avoidance;
-//! RFC 7323 window scaling (M3). Congestion control is M5: until then the
-//! sender is limited only by the peer's window.
+//! RFC 7323 window scaling (M3); congestion control (Reno, CUBIC), SACK
+//! (RFC 2018) and SACK-based loss recovery (RFC 6675-style, NewReno
+//! partial ACKs without SACK), limited transmit (M5).
 
 use std::collections::VecDeque;
 use std::hash::BuildHasher;
 use std::net::SocketAddrV4;
 use std::time::{Duration, Instant};
 
-use ustack_wire::tcp::{Flags, SeqNum, TcpRepr};
+use ustack_wire::tcp::{Flags, Sack, SeqNum, TcpRepr};
 
 use assembler::Assembler;
+use cc::{Algorithm, Cc};
 
 /// MSS we advertise: 1500-byte MTU minus 20 (IPv4) and 20 (TCP).
 pub const MSS: u16 = 1460;
@@ -49,6 +51,8 @@ pub const MAX_SYN_RETRIES: u32 = 6;
 pub const MAX_SYNACK_RETRIES: u32 = 5;
 /// Longest we hold back an ACK (RFC 9293 §3.8.6.3 allows up to 500 ms; Linux ~40 ms).
 pub const DELAYED_ACK: Duration = Duration::from_millis(40);
+/// Duplicate ACKs (or MSS-worth of SACKed data) that signal a loss (RFC 5681/6675).
+pub const DUP_THRESH: u32 = 3;
 
 /// The 11 connection states of RFC 9293 §3.3.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -90,6 +94,8 @@ pub struct Segment {
     pub window: u16,
     pub mss: Option<u16>,
     pub wscale: Option<u8>,
+    pub sack_permitted: bool,
+    pub sack: Sack,
     pub payload: Vec<u8>,
 }
 
@@ -104,7 +110,8 @@ impl Segment {
             window: self.window,
             mss: self.mss,
             window_scale: self.wscale,
-            sack_permitted: false,
+            sack_permitted: self.sack_permitted,
+            sack: self.sack,
             payload: &self.payload,
         }
     }
@@ -165,6 +172,34 @@ pub struct Tcb {
     snd_wl1: SeqNum,
     snd_wl2: SeqNum,
     peer_mss: u16,
+
+    // ---- congestion control and loss recovery (M5) ----
+    cc: Cc,
+    /// Both SYNs carried SACK-permitted.
+    sack_ok: bool,
+    /// Ranges above `snd_una` the peer reported holding (sorted, merged).
+    scoreboard: Vec<(SeqNum, SeqNum)>,
+    dupacks: u32,
+    /// In fast recovery until `snd_una` reaches this (RFC 6582 "recover").
+    recover: Option<SeqNum>,
+    /// Next sequence number to consider for hole retransmission in recovery.
+    rtx_next: SeqNum,
+    /// Unsacked data below this is presumed lost during recovery.
+    lost_end: SeqNum,
+    /// After an RTO: no fast recovery until SND.UNA passes this (the highest
+    /// sequence sent at the timeout), or one RTO would trigger a burst of
+    /// spurious recoveries from stale duplicate ACKs (RFC 6582 §3.2).
+    rto_recover: Option<SeqNum>,
+
+    /// Times fast recovery was entered.
+    fast_retransmits: u32,
+    /// Retransmission timeouts that fired.
+    timeouts: u32,
+    /// Resend the first hole on the next transmit even if `pipe` ≥ cwnd
+    /// (entering recovery, RFC 5681 §3.2; NewReno partial ACK, RFC 6582 §3.2).
+    force_rtx: bool,
+    /// Receiver: start of the latest out-of-order segment (reported first in SACK).
+    last_ooo: Option<SeqNum>,
 
     // ---- receive sequence space ----
     irs: SeqNum,
@@ -243,6 +278,19 @@ impl Tcb {
             snd_wl1: SeqNum(0),
             snd_wl2: SeqNum(0),
             peer_mss: DEFAULT_PEER_MSS,
+            cc: Cc::new(Algorithm::default(), DEFAULT_PEER_MSS),
+            sack_ok: false,
+            scoreboard: Vec::new(),
+            dupacks: 0,
+            recover: None,
+            rtx_next: iss,
+            lost_end: iss,
+            rto_recover: None,
+
+            fast_retransmits: 0,
+            timeouts: 0,
+            force_rtx: false,
+            last_ooo: None,
             irs: SeqNum(0),
             rcv_nxt: SeqNum(0),
             rcv_adv: SeqNum(0),
@@ -329,6 +377,35 @@ impl Tcb {
     pub fn srtt(&self) -> Option<Duration> {
         self.srtt
     }
+    /// Congestion window in bytes.
+    pub fn cwnd(&self) -> u32 {
+        self.cc.cwnd()
+    }
+    pub fn ssthresh(&self) -> u32 {
+        self.cc.ssthresh()
+    }
+    pub fn in_recovery(&self) -> bool {
+        self.recover.is_some()
+    }
+    /// Times fast retransmit / recovery was triggered.
+    pub fn fast_retransmits(&self) -> u32 {
+        self.fast_retransmits
+    }
+    /// Retransmission timeouts that fired.
+    pub fn timeouts(&self) -> u32 {
+        self.timeouts
+    }
+    pub fn sack_enabled(&self) -> bool {
+        self.sack_ok
+    }
+    pub fn congestion_control(&self) -> Algorithm {
+        self.cc.algorithm()
+    }
+    /// Choose the congestion control algorithm (before data flows).
+    pub fn set_congestion_control(&mut self, algo: Algorithm) {
+        self.cc = Cc::new(algo, self.peer_mss);
+    }
+
     /// Bytes received out of order, waiting for a gap to fill.
     pub fn reassembly_buffered(&self) -> usize {
         self.ooo.buffered()
@@ -437,7 +514,7 @@ impl Tcb {
                 | State::FinWait2
                 | State::CloseWait
         ) {
-            self.send_rst(self.snd_nxt);
+            self.send_rst(self.snd_max); // see the pure-ACK note in `transmit`
         }
         self.set_closed(CloseReason::Aborted);
     }
@@ -561,12 +638,27 @@ impl Tcb {
             self.ack_now = true;
             return;
         }
+        // RFC 5681 §2 duplicate ACK: no new data acked, nothing else carried,
+        // data outstanding, window unchanged.
+        let dup = ack == self.snd_una
+            && seg.payload.is_empty()
+            && !seg.flags.contains(Flags::FIN)
+            && self.snd_max > self.snd_una
+            && self.scaled_window(seg) == self.snd_wnd;
+
+        if self.sack_ok {
+            self.update_scoreboard(&seg.sack);
+        }
         if self.snd_una < ack {
             self.on_new_ack(ack, now);
+        } else if dup {
+            self.dupacks += 1;
         }
         if self.snd_una <= ack {
             self.update_window(seg);
         }
+
+        self.detect_loss();
         let fin_acked = self.fin_acked();
         match self.state {
             State::FinWait1 if fin_acked => self.state = State::FinWait2,
@@ -599,6 +691,9 @@ impl Tcb {
 
         let before = self.rcv_nxt;
         let had_gap = !self.ooo.is_empty();
+        if !seg.payload.is_empty() && seg.seq > before {
+            self.last_ooo = Some(seg.seq);
+        }
         let wnd = self.rcv_wnd();
         self.ooo.insert(seg.seq, seg.payload, self.rcv_nxt, wnd);
         while let Some(chunk) = self.ooo.pop_front(self.rcv_nxt) {
@@ -663,6 +758,39 @@ impl Tcb {
         if self.snd_nxt < self.snd_una {
             self.snd_nxt = self.snd_una; // peer had data we were about to resend
         }
+        self.scoreboard.retain_mut(|(l, r)| {
+            if *r <= ack {
+                return false;
+            }
+            if *l < ack {
+                *l = ack;
+            }
+            true
+        });
+        if self.rtx_next < ack {
+            self.rtx_next = ack;
+        }
+        self.dupacks = 0;
+        if self.rto_recover.is_some_and(|r| ack >= r) {
+            self.rto_recover = None;
+        }
+        match self.recover {
+            Some(point) if ack >= point => self.recover = None, // recovery done; cwnd = ssthresh
+            Some(_) => {
+                // Partial ACK (RFC 6582): without SACK, the next segment is lost too.
+                if !self.sack_ok || self.scoreboard.is_empty() {
+                    let next = ack + self.peer_mss as u32;
+                    if next > self.lost_end {
+                        self.lost_end = next;
+                    }
+                    self.force_rtx = true;
+                }
+            }
+            None => {
+                let srtt = self.srtt.unwrap_or(self.rto);
+                self.cc.on_ack(data as u32, now, srtt);
+            }
+        }
         self.rtx_count = 0;
         self.rtx_deadline = (self.snd_una != self.snd_max).then(|| now + self.rto);
     }
@@ -698,15 +826,25 @@ impl Tcb {
             return;
         }
         self.rtx_count += 1;
+        self.timeouts += 1;
         self.rto = (self.rto * 2).min(RTO_MAX);
         self.rtt_probe = None;
+        // RFC 5681 §3.1 / RFC 2018 §8: shrink to one segment and forget SACK state.
+        if self.is_synchronized() {
+            self.cc.on_timeout(self.flight_size());
+            self.rto_recover = Some(self.snd_max);
+        }
+        self.recover = None;
+        self.force_rtx = false;
+        self.dupacks = 0;
+        self.scoreboard.clear();
 
         match self.state {
             State::SynSent | State::SynReceived => self.send_syn(now),
             _ => {
                 self.snd_nxt = self.snd_una;
                 if !self.send_buf.is_empty() {
-                    let n = self.send_buf.len().min(self.peer_mss as usize);
+                    let n = self.send_buf.len().min(self.data_room() as usize);
                     let payload: Vec<u8> = self.send_buf.range(..n).copied().collect();
                     let flags = if n == self.send_buf.len() {
                         Flags::PSH
@@ -736,6 +874,9 @@ impl Tcb {
             self.ws_enabled = true;
             self.snd_wscale = shift;
         }
+        // We always offer SACK, so it is on iff the peer offered it too.
+        self.sack_ok = syn.sack_permitted;
+        self.cc = Cc::new(self.cc.algorithm(), self.peer_mss);
         // Our SYN/SYN-ACK advertises an unscaled 16-bit window.
         self.rcv_adv = self.rcv_nxt + (RECV_BUF as u32).min(u16::MAX as u32);
     }
@@ -796,13 +937,18 @@ impl Tcb {
         }
     }
 
-    fn set_window(&mut self, seg: &TcpRepr) {
+    /// The peer's window from `seg`, in bytes (SYN windows are never scaled).
+    fn scaled_window(&self, seg: &TcpRepr) -> u32 {
         let shift = if seg.flags.contains(Flags::SYN) || !self.ws_enabled {
             0
         } else {
             self.snd_wscale
         };
-        self.snd_wnd = (seg.window as u32) << shift;
+        (seg.window as u32) << shift
+    }
+
+    fn set_window(&mut self, seg: &TcpRepr) {
+        self.snd_wnd = self.scaled_window(seg);
         self.snd_wl1 = seg.seq;
         self.snd_wl2 = seg.ack.unwrap_or(self.snd_una);
         if self.snd_wnd > 0 {
@@ -818,6 +964,190 @@ impl Tcb {
         if self.snd_wl1 < seg.seq || (self.snd_wl1 == seg.seq && self.snd_wl2 <= ack) {
             self.set_window(seg);
         }
+    }
+
+    // ---- SACK and loss recovery ---------------------------------------------
+
+    /// Merge the peer's SACK blocks into the scoreboard (ignoring nonsense).
+    fn update_scoreboard(&mut self, sack: &Sack) {
+        for (l, r) in sack.iter() {
+            if l >= r || r <= self.snd_una || r > self.snd_max {
+                continue;
+            }
+            let l = if l < self.snd_una { self.snd_una } else { l };
+            self.scoreboard.push((l, r));
+        }
+        let base = self.snd_una;
+        self.scoreboard.sort_by_key(|(l, _)| l.diff(base));
+        let mut merged: Vec<(SeqNum, SeqNum)> = Vec::with_capacity(self.scoreboard.len());
+        for (l, r) in self.scoreboard.drain(..) {
+            match merged.last_mut() {
+                Some((_, pr)) if l <= *pr => {
+                    if r > *pr {
+                        *pr = r;
+                    }
+                }
+                _ => merged.push((l, r)),
+            }
+        }
+        self.scoreboard = merged;
+        if self.recover.is_some()
+            && let Some(&(_, high)) = self.scoreboard.last()
+            && high > self.lost_end
+        {
+            self.lost_end = high;
+        }
+    }
+
+    /// Data in flight for the multiplicative decrease: RFC 5681's FlightSize,
+    /// capped at cwnd so SACKed-but-unacknowledged data cannot inflate it.
+    fn flight_size(&self) -> u32 {
+        (self.snd_max.diff(self.snd_una).max(0) as u32).min(self.cc.cwnd())
+    }
+
+    /// SACKed bytes within `[a, b)`.
+    fn sacked_in(&self, a: SeqNum, b: SeqNum) -> u32 {
+        self.scoreboard
+            .iter()
+            .map(|&(l, r)| {
+                let lo = if l > a { l } else { a };
+                let hi = if r < b { r } else { b };
+                hi.diff(lo).max(0) as u32
+            })
+            .sum()
+    }
+
+    /// Enter fast recovery on DUP_THRESH duplicate ACKs, or once that many
+    /// segments' worth of data above SND.UNA has been SACKed (RFC 6675).
+    fn detect_loss(&mut self) {
+        if self.recover.is_some() || self.snd_una == self.snd_max || self.rto_recover.is_some() {
+            return;
+        }
+        let mss = self.peer_mss as u32;
+        let sacked = self.sacked_in(self.snd_una, self.snd_max);
+        if self.dupacks < DUP_THRESH && sacked < DUP_THRESH * mss {
+            return;
+        }
+        self.recover = Some(self.snd_max);
+        self.fast_retransmits += 1;
+        self.cc.on_congestion(self.flight_size());
+        self.rtx_next = self.snd_una;
+        self.lost_end = match self.scoreboard.last() {
+            Some(&(_, high)) if self.sack_ok => high,
+            _ => self.snd_una + mss,
+        };
+        self.rtt_probe = None; // Karn: retransmitted data must not be timed
+        self.force_rtx = true;
+    }
+
+    /// Bytes we believe are in the network (RFC 6675 "pipe", simplified):
+    /// outstanding, minus SACKed, minus presumed-lost holes not yet resent.
+    fn pipe(&self) -> u32 {
+        let outstanding = self.snd_nxt.diff(self.snd_una).max(0) as u32;
+        let sacked = self.sacked_in(self.snd_una, self.snd_nxt);
+        let lost = if self.recover.is_some() {
+            let a = if self.rtx_next > self.snd_una {
+                self.rtx_next
+            } else {
+                self.snd_una
+            };
+            let b = if self.lost_end < self.snd_nxt {
+                self.lost_end
+            } else {
+                self.snd_nxt
+            };
+            let span = b.diff(a).max(0) as u32;
+            span - self.sacked_in(a, b).min(span)
+        } else {
+            0
+        };
+        outstanding.saturating_sub(sacked).saturating_sub(lost)
+    }
+
+    /// The next unSACKed range at or after `rtx_next` and below `lost_end`.
+    fn next_hole(&self) -> Option<(SeqNum, SeqNum)> {
+        let end = if self.lost_end < self.snd_max {
+            self.lost_end
+        } else {
+            self.snd_max
+        };
+        let mut pos = if self.rtx_next > self.snd_una {
+            self.rtx_next
+        } else {
+            self.snd_una
+        };
+        for &(l, r) in &self.scoreboard {
+            if pos >= end {
+                return None;
+            }
+            if r <= pos {
+                continue;
+            }
+            if l <= pos {
+                pos = r; // inside a SACKed block: skip it
+                continue;
+            }
+            let stop = if l < end { l } else { end };
+            return Some((pos, stop));
+        }
+        (pos < end).then_some((pos, end))
+    }
+
+    /// Resend `n` bytes starting at `start` (or the FIN, if that is what is there).
+    fn retransmit(&mut self, start: SeqNum, n: u32, now: Instant) {
+        let data_end = self.snd_una + self.send_buf.len();
+        if start < data_end {
+            let n = n.min(data_end.diff(start) as u32) as usize;
+            let off = start.diff(self.snd_una) as usize;
+            let payload: Vec<u8> = self.send_buf.range(off..off + n).copied().collect();
+            let flags = if start + n == data_end {
+                Flags::PSH
+            } else {
+                Flags::empty()
+            };
+            self.push(start, flags, payload, now);
+        } else if self.fin_seq == Some(start) {
+            self.push(start, Flags::FIN, Vec::new(), now);
+        }
+    }
+
+    /// Payload room per segment: the peer's MSS minus our SACK option.
+    fn data_room(&self) -> u32 {
+        let blocks = if self.sack_ok {
+            self.ooo.ranges().count().min(Sack::MAX)
+        } else {
+            0
+        };
+        let opt = if blocks == 0 {
+            0
+        } else {
+            (2 + 8 * blocks as u32 + 3) & !3
+        };
+        self.peer_mss as u32 - opt
+    }
+
+    /// SACK blocks for an outgoing ACK: the latest out-of-order block first
+    /// (RFC 2018 §4), then the rest.
+    fn sack_blocks(&self) -> Sack {
+        let mut sack = Sack::default();
+        if !self.sack_ok || self.ooo.is_empty() {
+            return sack;
+        }
+        let ranges: Vec<(SeqNum, SeqNum)> = self.ooo.ranges().collect();
+        if let Some(latest) = self.last_ooo
+            && let Some(&(l, r)) = ranges.iter().find(|(l, r)| latest >= *l && latest < *r)
+        {
+            sack.push(l, r);
+        }
+        for (l, r) in ranges {
+            if sack.len() == Sack::MAX {
+                break;
+            }
+            if !sack.iter().any(|b| b == (l, r)) {
+                sack.push(l, r);
+            }
+        }
+        sack
     }
 
     // ---- small helpers -------------------------------------------------------
@@ -860,6 +1190,8 @@ impl Tcb {
             window: (RECV_BUF as u32).min(u16::MAX as u32) as u16, // never scaled
             mss: Some(MSS),
             wscale: offer_ws.then_some(RCV_WSCALE),
+            sack_permitted: !synack || self.sack_ok,
+            sack: Sack::default(),
             payload: Vec::new(),
         };
         self.emit(seg, now);
@@ -874,6 +1206,8 @@ impl Tcb {
             window: 0,
             mss: None,
             wscale: None,
+            sack_permitted: false,
+            sack: Sack::default(),
             payload: Vec::new(),
         });
     }
@@ -905,6 +1239,8 @@ impl Tcb {
             window,
             mss: None,
             wscale: None,
+            sack_permitted: false,
+            sack: self.sack_blocks(),
             payload,
         };
         self.emit(seg, now);
@@ -946,11 +1282,51 @@ impl Tcb {
         );
         if can_send {
             let data_end = self.snd_una + self.send_buf.len();
+            let room = self.data_room();
+            // Fast recovery (RFC 6675): resend presumed-lost holes first, as cwnd allows.
+            if self.recover.is_some() {
+                if std::mem::take(&mut self.force_rtx)
+                    && let Some((start, end)) = self.next_hole()
+                {
+                    let n = (end.diff(start) as u32).min(room);
+                    self.retransmit(start, n, now);
+                    self.rtx_next = start + n;
+                }
+                while self.pipe() < self.cc.window() {
+                    let Some((start, end)) = self.next_hole() else {
+                        break;
+                    };
+                    let n = (end.diff(start) as u32).min(room);
+                    self.retransmit(start, n, now);
+                    self.rtx_next = start + n;
+                }
+            }
+            // RFC 3042 limited transmit: each of the first two dup ACKs lets
+            // one more new segment out, to trigger the third.
+            let extra = if self.recover.is_none() {
+                self.dupacks.min(2) * self.peer_mss as u32
+            } else {
+                0
+            };
             while self.snd_nxt < data_end {
+                // Resending after a timeout: skip what the peer already SACKed.
+                if let Some(&(_, r)) = self
+                    .scoreboard
+                    .iter()
+                    .find(|(l, r)| *l <= self.snd_nxt && self.snd_nxt < *r)
+                {
+                    self.snd_nxt = if r < data_end { r } else { data_end };
+                    continue;
+                }
                 let in_flight = self.snd_nxt.diff(self.snd_una) as u32;
                 let window_left = self.snd_wnd.saturating_sub(in_flight);
+                let cwnd_left = self
+                    .cc
+                    .window()
+                    .saturating_add(extra)
+                    .saturating_sub(self.pipe());
                 let unsent = data_end.diff(self.snd_nxt) as u32;
-                let n = unsent.min(window_left).min(self.peer_mss as u32) as usize;
+                let n = unsent.min(window_left).min(cwnd_left).min(room) as usize;
                 if n == 0 {
                     break;
                 }
@@ -985,12 +1361,17 @@ impl Tcb {
             }
         }
         if self.ack_now && self.is_synchronized() {
-            self.push(self.snd_nxt, Flags::empty(), Vec::new(), now);
+            // Stamp pure ACKs with the highest sequence sent, not SND.NXT: after
+            // a timeout rewinds SND.NXT, the peer may already have that data and
+            // would discard an ACK carrying an old sequence number as
+            // unacceptable, so neither side could ever learn the other's ACK.
+            self.push(self.snd_max, Flags::empty(), Vec::new(), now);
         }
     }
 }
 
 mod assembler;
+pub mod cc;
 
 #[cfg(test)]
 mod tests;

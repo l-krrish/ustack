@@ -113,6 +113,58 @@ impl fmt::Debug for Flags {
     }
 }
 
+/// SACK blocks (RFC 2018): up to 4 `[left, right)` ranges of data the
+/// receiver holds beyond the cumulative ACK. Four is the most that fit in
+/// the 40 bytes of TCP options.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct Sack {
+    blocks: [(SeqNum, SeqNum); Sack::MAX],
+    len: u8,
+}
+
+impl Sack {
+    pub const MAX: usize = 4;
+
+    /// Add a block; returns false (and ignores it) if already full.
+    pub fn push(&mut self, left: SeqNum, right: SeqNum) -> bool {
+        if self.len as usize == Self::MAX {
+            return false;
+        }
+        self.blocks[self.len as usize] = (left, right);
+        self.len += 1;
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (SeqNum, SeqNum)> + '_ {
+        self.blocks[..self.len as usize].iter().copied()
+    }
+
+    /// Bytes this option takes on the wire (0 if empty).
+    fn wire_len(&self) -> usize {
+        if self.is_empty() {
+            0
+        } else {
+            2 + 8 * self.len()
+        }
+    }
+}
+
+impl fmt::Debug for Sack {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.iter().map(|(l, r)| l.0..r.0))
+            .finish()
+    }
+}
+
 /// The high-level meaning of a TCP segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TcpRepr<'a> {
@@ -128,6 +180,8 @@ pub struct TcpRepr<'a> {
     pub mss: Option<u16>,
     pub window_scale: Option<u8>,
     pub sack_permitted: bool,
+    /// SACK blocks carried by this segment.
+    pub sack: Sack,
     pub payload: &'a [u8],
 }
 
@@ -168,6 +222,7 @@ impl<'a> TcpRepr<'a> {
             mss: None,
             window_scale: None,
             sack_permitted: false,
+            sack: Sack::default(),
             payload: &b[hl..],
         };
         parse_options(&b[MIN_HEADER_LEN..hl], &mut repr)?;
@@ -185,6 +240,8 @@ impl<'a> TcpRepr<'a> {
         if self.sack_permitted {
             n += 2;
         }
+        n += self.sack.wire_len();
+        debug_assert!(n <= 40, "TCP options exceed 40 bytes");
         (n + 3) & !3 // pad to a 32-bit boundary
     }
 
@@ -241,6 +298,16 @@ impl<'a> TcpRepr<'a> {
             opts[i + 1] = 2;
             i += 2;
         }
+        if !self.sack.is_empty() {
+            opts[i] = 5;
+            opts[i + 1] = self.sack.wire_len() as u8;
+            i += 2;
+            for (l, r) in self.sack.iter() {
+                write_u32(opts, i, l.0);
+                write_u32(opts, i + 4, r.0);
+                i += 8;
+            }
+        }
         if i < opts.len() {
             opts[i] = 0; // End of option list
         }
@@ -272,7 +339,13 @@ fn parse_options(mut o: &[u8], r: &mut TcpRepr<'_>) -> Result<()> {
             (2, 2) => r.mss = Some(read_u16(body, 0)),
             (3, 1) => r.window_scale = Some(body[0].min(14)), // RFC 7323 §2.3
             (4, 0) => r.sack_permitted = true,
-            _ => {} // unknown or unsupported (timestamps, SACK blocks): skip
+            (5, n) if n > 0 && n % 8 == 0 => {
+                for blk in body.as_chunks::<8>().0 {
+                    r.sack
+                        .push(SeqNum(read_u32(blk, 0)), SeqNum(read_u32(blk, 4)));
+                }
+            }
+            _ => {} // unknown or unsupported (e.g. timestamps): skip
         }
         o = &o[len..];
     }
@@ -309,6 +382,7 @@ mod tests {
             mss: Some(1460),
             window_scale: Some(7),
             sack_permitted: true,
+            sack: Sack::default(),
             payload: &[],
         };
         assert_eq!(r.header_len(), 32);
@@ -332,11 +406,40 @@ mod tests {
             mss: None,
             window_scale: None,
             sack_permitted: false,
+            sack: Sack::default(),
             payload: b"hello",
         };
         let mut b = vec![0u8; r.buffer_len()];
         r.emit(&mut b, B, A);
         assert_eq!(TcpRepr::parse(&b, B, A).unwrap(), r);
+    }
+
+    #[test]
+    fn sack_blocks_roundtrip() {
+        let mut sack = Sack::default();
+        for i in 0..4u32 {
+            assert!(sack.push(SeqNum(1000 + i * 100), SeqNum(1050 + i * 100)));
+        }
+        assert!(!sack.push(SeqNum(1), SeqNum(2)), "at most 4 blocks");
+        let r = TcpRepr {
+            src_port: 1,
+            dst_port: 2,
+            seq: SeqNum(7),
+            ack: Some(SeqNum(1000)),
+            flags: Flags::empty(),
+            window: 100,
+            mss: None,
+            window_scale: None,
+            sack_permitted: false,
+            sack,
+            payload: b"x",
+        };
+        assert_eq!(r.header_len(), 20 + 36); // 34 bytes of SACK, padded
+        let mut b = vec![0u8; r.buffer_len()];
+        r.emit(&mut b, A, B);
+        let p = TcpRepr::parse(&b, A, B).unwrap();
+        assert_eq!(p, r);
+        assert_eq!(p.sack.iter().nth(2), Some((SeqNum(1200), SeqNum(1250))));
     }
 
     #[test]
@@ -351,6 +454,7 @@ mod tests {
             mss: Some(536),
             window_scale: None,
             sack_permitted: false,
+            sack: Sack::default(),
             payload: &[],
         };
         let mut b = vec![0u8; r.buffer_len()];

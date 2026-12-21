@@ -17,6 +17,11 @@ impl Assembler {
         self.ranges.is_empty()
     }
 
+    /// The buffered `[start, end)` ranges, in order.
+    pub fn ranges(&self) -> impl Iterator<Item = (SeqNum, SeqNum)> + '_ {
+        self.ranges.iter().map(|(s, d)| (*s, *s + d.len()))
+    }
+
     /// Total bytes buffered out of order.
     pub fn buffered(&self) -> usize {
         self.ranges.iter().map(|(_, d)| d.len()).sum()

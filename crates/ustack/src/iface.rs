@@ -399,6 +399,7 @@ impl Interface {
             mss: None,
             window_scale: None,
             sack_permitted: false,
+            sack: Default::default(),
             payload: &[],
         };
         let (src, dst) = (self.cfg.ip, ip.src);
@@ -739,6 +740,7 @@ pub(crate) mod tests {
             mss: Some(1460),
             window_scale: Some(7),
             sack_permitted: true,
+            sack: Default::default(),
             payload: &[],
         }
     }
@@ -774,6 +776,7 @@ pub(crate) mod tests {
             mss: None,
             window_scale: None,
             sack_permitted: false,
+            sack: Default::default(),
             payload: b"GET / HTTP/1.1\r\n",
             ..syn()
         };
@@ -900,6 +903,7 @@ pub(crate) mod tests {
             mss: None,
             window_scale: None,
             sack_permitted: false,
+            sack: Default::default(),
             ..syn()
         };
         i.receive(&tcp_frame(&stray), now);

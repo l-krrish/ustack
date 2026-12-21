@@ -119,6 +119,11 @@ impl Stack {
         *self.shared().lock().iface.config()
     }
 
+    /// Congestion control for connections opened from now on.
+    pub fn set_congestion_control(&self, algo: crate::tcp::cc::Algorithm) {
+        self.shared().lock().iface.set_congestion_control(algo);
+    }
+
     /// A snapshot of the interface counters.
     pub fn stats(&self) -> crate::iface::Stats {
         self.shared().lock().iface.stats().clone()

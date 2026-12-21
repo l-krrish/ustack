@@ -3,6 +3,8 @@
 use super::*;
 use std::net::Ipv4Addr;
 
+use crate::tcp::cc::Algorithm;
+
 const L: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 80);
 const R: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 40000);
 const ISS: SeqNum = SeqNum(1000);
@@ -25,6 +27,7 @@ fn seg(seq: SeqNum, ack: Option<SeqNum>, flags: Flags, payload: &[u8]) -> TcpRep
         mss: None,
         window_scale: None,
         sack_permitted: false,
+        sack: Default::default(),
         payload,
     }
 }
@@ -791,6 +794,23 @@ fn ack_beyond_rewound_snd_nxt_is_accepted() {
 }
 
 #[test]
+fn pure_acks_carry_snd_max_after_a_rewind() {
+    // Regression: after an RTO rewinds SND.NXT, a pure ACK stamped with
+    // SND.NXT is "old" to a peer that already has that data, so the peer
+    // drops it and the connection livelocks.
+    let mut t = established_with(syn(Some(100), 65535));
+    t.send(&[7u8; 300], now()).unwrap();
+    t.take_output();
+    fire(&mut t); // rewinds and resends [0, 100)
+    t.take_output();
+    t.on_segment(&seg(IRS + 1u32, Some(ISS + 1u32), Flags::PSH, b"hi"), now());
+    t.on_segment(&seg(IRS + 3u32, Some(ISS + 1u32), Flags::PSH, b"hi"), now());
+    let ack = t.take_output().pop().unwrap();
+    assert!(ack.payload.is_empty());
+    assert_eq!(ack.seq, ISS + 301u32, "SND.MAX, not the rewound SND.NXT");
+}
+
+#[test]
 fn fin_is_retransmitted() {
     let mut t = established();
     t.close(now());
@@ -1035,4 +1055,202 @@ fn small_reads_do_not_reopen_the_window() {
     t.recv(&mut buf, now());
     let s = one(&mut t); // 2100 ≥ MSS: window update
     assert!(s.window >= 2100);
+}
+
+// ---- M5: SACK, congestion control, fast retransmit -------------------------
+
+use ustack_wire::tcp::Sack;
+
+fn sack_syn(mss: u16, window: u16) -> TcpRepr<'static> {
+    TcpRepr {
+        sack_permitted: true,
+        ..syn(Some(mss), window)
+    }
+}
+
+/// SACK blocks given as byte offsets from ISS+1 (our first data byte).
+fn sack_of(blocks: &[(u32, u32)]) -> Sack {
+    let mut s = Sack::default();
+    for &(l, r) in blocks {
+        s.push(ISS + 1u32 + l, ISS + 1u32 + r);
+    }
+    s
+}
+
+fn ack_with(ack_off: u32, blocks: &[(u32, u32)]) -> TcpRepr<'static> {
+    TcpRepr {
+        sack: sack_of(blocks),
+        ..seg(IRS + 1u32, Some(ISS + 1u32 + ack_off), Flags::empty(), &[])
+    }
+}
+
+fn sent(out: &[Segment]) -> Vec<(u32, usize)> {
+    out.iter()
+        .filter(|s| !s.payload.is_empty())
+        .map(|s| ((s.seq - (ISS + 1u32)) as u32, s.payload.len()))
+        .collect()
+}
+
+#[test]
+fn sack_is_negotiated_only_if_both_offer() {
+    let mut t = Tcb::connect(L, R, ISS, now());
+    assert!(one(&mut t).sack_permitted, "we always offer SACK");
+
+    let mut t = Tcb::accept_syn(L, R, &sack_syn(1460, 65535), ISS, now());
+    assert!(one(&mut t).sack_permitted && t.sack_enabled());
+    let mut t = Tcb::accept_syn(L, R, &syn(Some(1460), 65535), ISS, now());
+    assert!(!one(&mut t).sack_permitted && !t.sack_enabled());
+}
+
+#[test]
+fn receiver_reports_sack_blocks_latest_first() {
+    let mut t = established_with(sack_syn(1460, 65535));
+    t.on_segment(
+        &seg(IRS + 11u32, Some(ISS + 1u32), Flags::empty(), b"bbbbb"),
+        now(),
+    );
+    let s = one(&mut t);
+    assert_eq!(
+        s.sack.iter().collect::<Vec<_>>(),
+        [(IRS + 11u32, IRS + 16u32)]
+    );
+    t.on_segment(
+        &seg(IRS + 21u32, Some(ISS + 1u32), Flags::empty(), b"ccccc"),
+        now(),
+    );
+    let s = one(&mut t);
+    assert_eq!(
+        s.sack.iter().collect::<Vec<_>>(),
+        [(IRS + 21u32, IRS + 26u32), (IRS + 11u32, IRS + 16u32)],
+        "most recent block first"
+    );
+    // Gaps filled: no more SACK blocks.
+    t.on_segment(
+        &seg(IRS + 1u32, Some(ISS + 1u32), Flags::empty(), &[0u8; 20]),
+        now(),
+    );
+    let s = one(&mut t);
+    assert_eq!((s.ack, s.sack.len()), (Some(IRS + 26u32), 0));
+}
+
+#[test]
+fn sack_option_reduces_payload_room() {
+    let mut t = established_with(sack_syn(1460, 65535));
+    t.on_segment(
+        &seg(IRS + 11u32, Some(ISS + 1u32), Flags::empty(), b"x"),
+        now(),
+    );
+    t.take_output();
+    t.send(&[0u8; 3000], now()).unwrap();
+    let out = t.take_output();
+    // One SACK block = 10 option bytes, padded to 12, so 1448 bytes of data.
+    assert_eq!(out[0].payload.len(), 1448);
+    assert_eq!(out[0].sack.len(), 1);
+}
+
+#[test]
+fn congestion_window_limits_the_initial_burst() {
+    let mut t = established();
+    t.send(&[0u8; 100_000], now()).unwrap();
+    let bytes: usize = t.take_output().iter().map(|s| s.payload.len()).sum();
+    assert_eq!(bytes, 14_600, "RFC 6928 initial window of 10 segments");
+    // One ACK for everything: slow start grows cwnd and more goes out.
+    t.on_segment(
+        &seg(IRS + 1u32, Some(ISS + 14_601u32), Flags::empty(), &[]),
+        now(),
+    );
+    assert_eq!(t.cwnd(), 14_600 + 2 * 1460, "ABC: at most 2 MSS per ACK");
+    let bytes: usize = t.take_output().iter().map(|s| s.payload.len()).sum();
+    assert_eq!(bytes, t.cwnd() as usize);
+}
+
+#[test]
+fn three_dup_acks_trigger_fast_retransmit_then_newreno_partial_ack() {
+    let mut t = established_with(syn(Some(100), 65535)); // no SACK
+    t.set_congestion_control(Algorithm::Reno);
+    t.send(&[7u8; 1500], now()).unwrap();
+    assert_eq!(sent(&t.take_output()).len(), 10, "IW = 10 × 100");
+
+    // Segment 0 is lost; the peer dup-ACKs every later segment.
+    t.on_segment(&ack_with(0, &[]), now());
+    assert_eq!(sent(&t.take_output()), [(1000, 100)], "limited transmit");
+    t.on_segment(&ack_with(0, &[]), now());
+    assert_eq!(sent(&t.take_output()), [(1100, 100)], "limited transmit");
+    assert!(!t.in_recovery());
+    t.on_segment(&ack_with(0, &[]), now());
+    assert!(t.in_recovery());
+    assert_eq!(t.fast_retransmits(), 1);
+    assert_eq!(t.ssthresh(), 500, "half of min(FlightSize 1200, cwnd 1000)");
+    assert_eq!(
+        sent(&t.take_output()),
+        [(0, 100)],
+        "fast retransmit of the hole"
+    );
+
+    // Partial ACK: segment 1 was lost too (no SACK to say so) → resend it.
+    t.on_segment(&ack_with(100, &[]), now());
+    assert!(t.in_recovery());
+    assert!(sent(&t.take_output()).contains(&(100, 100)));
+
+    // Everything up to the recovery point acknowledged: recovery ends.
+    t.on_segment(&ack_with(1200, &[]), now());
+    assert!(!t.in_recovery());
+    assert_eq!(t.cwnd(), 500, "cwnd = ssthresh after recovery");
+}
+
+#[test]
+fn sack_recovery_resends_only_the_holes() {
+    let mut t = established_with(sack_syn(100, 65535));
+    t.send(&[7u8; 1000], now()).unwrap();
+    t.take_output();
+    // Segments [100,200) and [400,500) are lost.
+    t.on_segment(&ack_with(100, &[(200, 400)]), now());
+    assert!(!t.in_recovery(), "only 200 bytes SACKed so far");
+    t.on_segment(&ack_with(100, &[(500, 1000), (200, 400)]), now());
+    assert!(t.in_recovery(), "700 bytes SACKed above SND.UNA ≥ 3 MSS");
+    assert_eq!(sent(&t.take_output()), [(100, 100), (400, 100)]);
+    // CUBIC backs off cwnd (1100 after the first ACK's slow-start growth) × 0.7.
+    assert_eq!(t.cwnd(), 770);
+
+    t.on_segment(&ack_with(1000, &[]), now());
+    assert!(!t.in_recovery());
+    assert_eq!(t.send_queued(), 0);
+}
+
+#[test]
+fn timeout_collapses_cwnd_to_one_segment_and_forgets_sack() {
+    let mut t = established_with(sack_syn(100, 65535));
+    t.send(&[7u8; 1000], now()).unwrap();
+    t.take_output();
+    t.on_segment(&ack_with(0, &[(500, 700)]), now()); // 200 B SACKed: no recovery yet
+    assert!(!t.in_recovery());
+    t.take_output();
+    fire(&mut t);
+    assert_eq!(t.cwnd(), 100);
+    assert!(!t.in_recovery());
+    assert_eq!(sent(&t.take_output()), [(0, 100)]);
+}
+
+#[test]
+fn window_updates_and_data_are_not_dup_acks() {
+    let mut t = established_with(syn(Some(100), 65535));
+    t.send(&[7u8; 500], now()).unwrap();
+    t.take_output();
+    for w in [60000u16, 50000, 40000] {
+        t.on_segment(
+            &TcpRepr {
+                window: w,
+                ..ack_with(0, &[])
+            },
+            now(),
+        );
+    }
+    t.on_segment(
+        &seg(IRS + 1u32, Some(ISS + 1u32), Flags::PSH, b"data"),
+        now(),
+    );
+    assert!(
+        !t.in_recovery(),
+        "window changes and data-carrying ACKs don't count"
+    );
 }

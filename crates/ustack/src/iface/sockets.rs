@@ -14,6 +14,7 @@ use ustack_wire::ipv4::{Ipv4Repr, Protocol};
 use ustack_wire::tcp::{Flags, TcpRepr};
 
 use super::{Interface, is_unicast};
+use crate::tcp::cc::Algorithm;
 use crate::tcp::{CloseReason, IsnGenerator, Segment, State, Tcb};
 
 const EPHEMERAL_FIRST: u16 = 49152;
@@ -86,6 +87,8 @@ pub(super) struct TcpTable {
     changed: Vec<SocketHandle>,
     /// Listeners whose accept queue grew since the last `tcp_take_events`.
     accept_ready: Vec<u16>,
+    /// Congestion control for new connections.
+    cc: Algorithm,
 }
 
 /// Which sockets may have become readable, writable, connected, closed or
@@ -172,7 +175,9 @@ impl Interface {
             return Err(TcpError::AddrInUse);
         }
         let iss = self.tcp.isn.isn(local, remote, now);
-        let h = self.insert_conn(Tcb::connect(local, remote, iss, now), None);
+        let mut tcb = Tcb::connect(local, remote, iss, now);
+        tcb.set_congestion_control(self.tcp.cc);
+        let h = self.insert_conn(tcb, None);
         self.flush_tcp(h, State::Closed, now);
         Ok(h)
     }
@@ -250,6 +255,20 @@ impl Interface {
         let _ = self.with_tcb(h, now, |t| t.close(now));
     }
 
+    /// Congestion control algorithm for connections opened from now on.
+    pub fn set_congestion_control(&mut self, algo: Algorithm) {
+        self.tcp.cc = algo;
+    }
+
+    pub fn congestion_control(&self) -> Algorithm {
+        self.tcp.cc
+    }
+
+    /// Run `f` on a connection's TCB for inspection (cwnd, SACK, ...).
+    pub fn tcp_inspect<R>(&self, h: SocketHandle, f: impl FnOnce(&Tcb) -> R) -> Option<R> {
+        self.tcp.conns.get(&h).map(|c| f(&c.tcb))
+    }
+
     /// Connections in the table (including ones in TIME-WAIT).
     pub fn tcp_connection_count(&self) -> usize {
         self.tcp.conns.len()
@@ -313,7 +332,9 @@ impl Interface {
             return true;
         }
         let iss = self.tcp.isn.isn(local, remote, now);
-        let h = self.insert_conn(Tcb::accept_syn(local, remote, seg, iss, now), Some(port));
+        let mut tcb = Tcb::accept_syn(local, remote, seg, iss, now);
+        tcb.set_congestion_control(self.tcp.cc);
+        let h = self.insert_conn(tcb, Some(port));
         self.flush_tcp(h, State::Listen, now);
         true
     }
