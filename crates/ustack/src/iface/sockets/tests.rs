@@ -230,6 +230,47 @@ fn abort_resets_the_peer() {
 }
 
 #[test]
+fn a_dead_handle_does_not_unindex_a_newer_connection_on_the_same_tuple() {
+    // Found by the property tests. B aborts, the peer's SYN is replayed
+    // (a duplicate) and opens a fresh connection on the same 4-tuple; a
+    // later call on B's old, unreleased handle must not orphan the new one.
+    let mut net = Net::new();
+    net.b.tcp_listen(80, 8).unwrap();
+    net.a
+        .tcp_connect(SocketAddrV4::new(B_IP, 80), net.now)
+        .unwrap();
+    // Let ARP resolve and capture A's SYN on the way.
+    let mut syn = None;
+    for _ in 0..4 {
+        while let Some(f) = net.a.poll_transmit() {
+            // IPv4 (no options) carrying a TCP segment with only SYN set.
+            if f[12..14] == [0x08, 0x00] && f[23] == 6 && f[47] == 0x02 {
+                syn = Some(f.clone());
+            }
+            net.b.receive(&f, net.now);
+        }
+        while let Some(f) = net.b.poll_transmit() {
+            net.a.receive(&f, net.now);
+        }
+    }
+    net.pump();
+    let old = net.b.tcp_accept(80).unwrap();
+    net.b.tcp_abort(old, net.now).unwrap();
+    // Replay the SYN straight to B (A never sees the result).
+    let syn = syn.unwrap();
+    net.b.receive(&syn, net.now);
+    while net.b.poll_transmit().is_some() {}
+    assert_eq!(
+        net.b.tcp_connection_count(),
+        2,
+        "replayed SYN opened a new connection"
+    );
+    net.b.tcp_check_invariants().unwrap();
+    let _ = net.b.tcp_close(old, net.now);
+    net.b.tcp_check_invariants().unwrap();
+}
+
+#[test]
 fn backlog_full_drops_syn() {
     let mut net = Net::new();
     net.b.tcp_listen(80, 1).unwrap();
@@ -437,6 +478,11 @@ impl LossyNet {
         }
         self.a.poll(self.now);
         self.b.poll(self.now);
+        for (name, i) in [("A", &self.a), ("B", &self.b)] {
+            if let Err(e) = i.tcp_check_invariants() {
+                panic!("{name} invariant violated at {:?}: {e}", self.now);
+            }
+        }
         true
     }
 

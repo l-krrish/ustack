@@ -1,0 +1,39 @@
+[package]
+name = "ustack-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+ustack = { path = "../crates/ustack" }
+ustack-wire = { path = "../crates/ustack-wire" }
+
+# Not part of the main workspace (needs libFuzzer).
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "wire_parse"
+path = "fuzz_targets/wire_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tcb_ops"
+path = "fuzz_targets/tcb_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "iface_frames"
+path = "fuzz_targets/iface_frames.rs"
+test = false
+doc = false
+bench = false

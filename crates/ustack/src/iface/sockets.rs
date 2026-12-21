@@ -269,6 +269,29 @@ impl Interface {
         self.tcp.conns.get(&h).map(|c| f(&c.tcb))
     }
 
+    /// Check every connection's invariants and the socket table's own
+    /// consistency (for fuzzing and property tests).
+    #[doc(hidden)]
+    pub fn tcp_check_invariants(&self) -> Result<(), String> {
+        for (h, c) in &self.tcp.conns {
+            c.tcb
+                .check_invariants()
+                .map_err(|e| format!("{h:?}: {e}"))?;
+            let key = (c.tcb.local(), c.tcb.remote());
+            let indexed = self.tcp.by_tuple.get(&key) == Some(h);
+            if indexed != (c.tcb.state() != State::Closed) {
+                return Err(format!(
+                    "{h:?}: tuple index out of sync in {:?}",
+                    c.tcb.state()
+                ));
+            }
+        }
+        if self.tcp.by_tuple.len() > self.tcp.conns.len() {
+            return Err("tuple index has stale entries".into());
+        }
+        Ok(())
+    }
+
     /// Connections in the table (including ones in TIME-WAIT).
     pub fn tcp_connection_count(&self) -> usize {
         self.tcp.conns.len()
@@ -419,7 +442,12 @@ impl Interface {
         }
 
         if after == State::Closed {
-            self.tcp.by_tuple.remove(&(local, remote));
+            // Only unindex if the entry is still ours: a dead handle the app
+            // has not released yet can share its 4-tuple with a newer
+            // connection (e.g. the peer reconnected after we aborted).
+            if self.tcp.by_tuple.get(&(local, remote)) == Some(&h) {
+                self.tcp.by_tuple.remove(&(local, remote));
+            }
             let c = &self.tcp.conns[&h];
             let unaccepted = c.listener.is_some() && !c.accepted;
             if c.released || unaccepted {
@@ -469,3 +497,6 @@ impl Interface {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod proptests;

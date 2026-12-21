@@ -26,6 +26,15 @@ use cc::{Algorithm, Cc};
 pub const MSS: u16 = 1460;
 /// Peer MSS assumed when the SYN carries no MSS option (RFC 9293 §3.7.1).
 pub const DEFAULT_PEER_MSS: u16 = 536;
+/// Smallest peer MSS we accept (Linux `TCP_MIN_MSS`). A tiny advertised MSS
+/// would otherwise turn every byte into a segment, a cheap way to make us
+/// flood the network or wrap our size arithmetic.
+pub const MIN_PEER_MSS: u16 = 88;
+/// Largest window-scale shift (RFC 7323 §2.3); larger offers are clamped.
+pub const MAX_WSCALE: u8 = 14;
+/// Minimum gap between ACKs sent in answer to invalid zero-length segments
+/// (Linux `tcp_invalid_ratelimit`).
+pub const INVALID_ACK_INTERVAL: Duration = Duration::from_millis(500);
 /// Receive buffer (and so the largest window we advertise).
 pub const RECV_BUF: usize = 1 << 20;
 /// Our window scale shift: the smallest that fits `RECV_BUF` in 16 bits.
@@ -232,6 +241,8 @@ pub struct Tcb {
     // ---- ACK policy ----
     /// Send an ACK on the next transmit, no matter what.
     ack_now: bool,
+    /// Last time we answered an invalid zero-length segment (rate limit).
+    last_invalid_ack: Option<Instant>,
     /// A delayed ACK is owed by this time.
     ack_deadline: Option<Instant>,
     /// In-order data segments received since we last sent an ACK.
@@ -304,6 +315,7 @@ impl Tcb {
             fin_seq: None,
             peer_fin: false,
             ack_now: false,
+            last_invalid_ack: None,
             ack_deadline: None,
             segs_since_ack: 0,
             rto: RTO_INIT,
@@ -377,7 +389,106 @@ impl Tcb {
     pub fn srtt(&self) -> Option<Duration> {
         self.srtt
     }
+    /// Check the TCB's internal invariants (used by fuzzing and property
+    /// tests). Returns a description of the first violation.
+    #[doc(hidden)]
+    pub fn check_invariants(&self) -> Result<(), String> {
+        let err = |m: String| {
+            Err(format!(
+                "{m} in {:?} (una={} nxt={} max={})",
+                self.state, self.snd_una.0, self.snd_nxt.0, self.snd_max.0
+            ))
+        };
+        if self.state == State::Closed {
+            if self.rtx_deadline.is_some()
+                || self.persist_deadline.is_some()
+                || self.time_wait_until.is_some()
+                || self.ack_deadline.is_some()
+            {
+                return err("timer armed while CLOSED".into());
+            }
+            return Ok(());
+        }
+        if !(self.snd_una <= self.snd_nxt && self.snd_nxt <= self.snd_max) {
+            return err("send sequence out of order".into());
+        }
+        let in_flight = self.snd_max.diff(self.snd_una) as usize;
+        if in_flight > self.send_buf.len() + 2 {
+            return err(format!(
+                "{in_flight} bytes in flight but only {} buffered",
+                self.send_buf.len()
+            ));
+        }
+        if self.send_buf.len() > SEND_BUF || self.recv_buf.len() > RECV_BUF {
+            return err("buffer over capacity".into());
+        }
+        if let Some(f) = self.fin_seq
+            && !self.fin_acked()
+            && self.snd_una + self.send_buf.len() != f
+        {
+            return err(format!(
+                "FIN at {} but data ends at {}",
+                f.0,
+                (self.snd_una + self.send_buf.len()).0
+            ));
+        }
+        if self.is_synchronized() {
+            let free = (RECV_BUF - self.recv_buf.len()) as i32;
+            if self.rcv_adv.diff(self.rcv_nxt) > free {
+                return err("advertised window exceeds free buffer".into());
+            }
+        }
+        let mut prev: Option<SeqNum> = None;
+        for &(l, r) in &self.scoreboard {
+            if l >= r || l < self.snd_una || r > self.snd_max || prev.is_some_and(|p| l <= p) {
+                return err(format!(
+                    "bad scoreboard {:?}",
+                    self.scoreboard
+                        .iter()
+                        .map(|(l, r)| (l.0, r.0))
+                        .collect::<Vec<_>>()
+                ));
+            }
+            prev = Some(r);
+        }
+        if self.state == State::TimeWait && self.time_wait_until.is_none() {
+            return err("TIME-WAIT without its timer".into());
+        }
+        if self.snd_una != self.snd_max
+            && self.rtx_deadline.is_none()
+            && self.persist_deadline.is_none()
+            && self.is_synchronized()
+        {
+            return err("data in flight but no retransmission timer".into());
+        }
+        if self.cc.algorithm() != Algorithm::None && self.cc.cwnd() < self.peer_mss as u32 {
+            return err(format!("cwnd {} below one MSS", self.cc.cwnd()));
+        }
+        Ok(())
+    }
+
     /// Congestion window in bytes.
+    /// One-line dump of the send/receive state, for test diagnostics.
+    #[doc(hidden)]
+    pub fn debug_summary(&self) -> String {
+        format!(
+            "{:?} una={} nxt={} max={} wnd={} cwnd={} queued={} rcv_nxt={} rcv_wnd={} avail={} timers=({:?},{:?}) rtos={}",
+            self.state,
+            self.snd_una.0.wrapping_sub(self.iss.0),
+            self.snd_nxt.0.wrapping_sub(self.iss.0),
+            self.snd_max.0.wrapping_sub(self.iss.0),
+            self.snd_wnd,
+            self.cc.cwnd(),
+            self.send_queued(),
+            self.rcv_nxt.0.wrapping_sub(self.irs.0),
+            self.rcv_wnd(),
+            self.recv_available(),
+            self.rtx_deadline.is_some(),
+            self.persist_deadline.is_some(),
+            self.timeouts,
+        )
+    }
+
     pub fn cwnd(&self) -> u32 {
         self.cc.cwnd()
     }
@@ -597,14 +708,14 @@ impl Tcb {
                 // Retransmitted FIN: our last ACK was lost. Re-ACK, restart 2MSL.
                 self.time_wait_until = Some(now + TIME_WAIT);
             }
-            self.ack_now = true;
+            self.ack_invalid(seg, now);
             return;
         }
 
         // 2. RST (RFC 5961 §3.2: only an exact match resets; else challenge ACK).
         if seg.flags.contains(Flags::RST) {
             if seg.seq != self.rcv_nxt {
-                self.ack_now = true;
+                self.ack_invalid(seg, now);
                 return;
             }
             let reason = match self.state {
@@ -618,7 +729,7 @@ impl Tcb {
 
         // 4. SYN in a synchronized state (RFC 5961 §4.2: challenge ACK).
         if seg.flags.contains(Flags::SYN) {
-            self.ack_now = true;
+            self.ack_invalid(seg, now);
             return;
         }
 
@@ -635,7 +746,7 @@ impl Tcb {
         }
         if ack > self.snd_max {
             // Acknowledges something we never sent.
-            self.ack_now = true;
+            self.ack_invalid(seg, now);
             return;
         }
         // RFC 5681 §2 duplicate ACK: no new data acked, nothing else carried,
@@ -677,6 +788,28 @@ impl Tcb {
         ) {
             self.receive_data(seg, now);
         }
+    }
+
+    /// Answer an unacceptable segment with an ACK, except that zero-length
+    /// segments (and SYNs) get at most one answer per [`INVALID_ACK_INTERVAL`].
+    /// Two endpoints that each find the other's ACKs invalid (say, a stale
+    /// connection facing a fresh one on the same 4-tuple) would otherwise
+    /// ACK each other forever. Data segments cannot form such a loop, so
+    /// they are always answered (Linux `tcp_oow_rate_limited`, RFC 5961 §7).
+    fn ack_invalid(&mut self, seg: &TcpRepr, now: Instant) {
+        let carries_data = !seg.payload.is_empty() || seg.flags.contains(Flags::FIN);
+        if carries_data && !seg.flags.contains(Flags::SYN) {
+            self.ack_now = true;
+            return;
+        }
+        if self
+            .last_invalid_ack
+            .is_some_and(|t| now < t + INVALID_ACK_INTERVAL)
+        {
+            return;
+        }
+        self.last_invalid_ack = Some(now);
+        self.ack_now = true;
     }
 
     /// Accept payload (in or out of order) and a FIN, and decide how soon to ACK.
@@ -869,10 +1002,11 @@ impl Tcb {
     fn learn_peer_syn(&mut self, syn: &TcpRepr) {
         self.irs = syn.seq;
         self.rcv_nxt = syn.seq + 1u32;
-        self.peer_mss = syn.mss.unwrap_or(DEFAULT_PEER_MSS).min(MSS);
+        self.peer_mss = syn.mss.unwrap_or(DEFAULT_PEER_MSS).clamp(MIN_PEER_MSS, MSS);
         if let Some(shift) = syn.window_scale {
             self.ws_enabled = true;
-            self.snd_wscale = shift;
+            // RFC 7323 §2.3: a shift above 14 is treated as 14.
+            self.snd_wscale = shift.min(MAX_WSCALE);
         }
         // We always offer SACK, so it is on iff the peer offered it too.
         self.sack_ok = syn.sack_permitted;
@@ -1123,7 +1257,7 @@ impl Tcb {
         } else {
             (2 + 8 * blocks as u32 + 3) & !3
         };
-        self.peer_mss as u32 - opt
+        (self.peer_mss as u32).saturating_sub(opt).max(1)
     }
 
     /// SACK blocks for an outgoing ACK: the latest out-of-order block first

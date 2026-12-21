@@ -976,6 +976,28 @@ fn window_scaling_negotiated_on_passive_open() {
 }
 
 #[test]
+fn window_scale_above_14_is_clamped() {
+    // Found by fuzzing (in a debug build, as a shift overflow panic).
+    let syn = TcpRepr {
+        window_scale: Some(242),
+        ..syn(Some(1460), 65535)
+    };
+    let mut t = Tcb::accept_syn(L, R, &syn, ISS, now());
+    t.set_congestion_control(crate::tcp::cc::Algorithm::None);
+    t.take_output();
+    t.on_segment(
+        &TcpRepr {
+            window: 1,
+            ..seg(IRS + 1u32, Some(ISS + 1u32), Flags::empty(), &[])
+        },
+        now(),
+    );
+    t.send(&[0u8; 40_000], now()).unwrap();
+    let sent: usize = t.take_output().iter().map(|s| s.payload.len()).sum();
+    assert_eq!(sent, 1 << MAX_WSCALE, "a window of 1 means 2^14 bytes");
+}
+
+#[test]
 fn no_window_scaling_unless_the_peer_offers_it() {
     let mut t = Tcb::accept_syn(L, R, &syn(Some(1460), 65535), ISS, now());
     assert_eq!(one(&mut t).wscale, None);
@@ -1134,6 +1156,27 @@ fn receiver_reports_sack_blocks_latest_first() {
 }
 
 #[test]
+fn tiny_peer_mss_is_clamped() {
+    // Found by fuzzing: MSS 1 with SACK and out-of-order data made
+    // `peer_mss - sack_option_len` wrap around, emitting a giant segment.
+    let mut t = established_with(sack_syn(1, 65535));
+    t.on_segment(
+        &seg(IRS + 50u32, Some(ISS + 1u32), Flags::empty(), b"x"),
+        now(),
+    );
+    t.take_output();
+    t.send(&[0u8; 5000], now()).unwrap();
+    let out = t.take_output();
+    assert!(!out.is_empty());
+    assert!(out.iter().all(|s| s.payload.len() <= MIN_PEER_MSS as usize));
+    assert_eq!(
+        out[0].payload.len(),
+        MIN_PEER_MSS as usize - 12,
+        "88 minus one SACK block"
+    );
+}
+
+#[test]
 fn sack_option_reduces_payload_room() {
     let mut t = established_with(sack_syn(1460, 65535));
     t.on_segment(
@@ -1252,5 +1295,41 @@ fn window_updates_and_data_are_not_dup_acks() {
     assert!(
         !t.in_recovery(),
         "window changes and data-carrying ACKs don't count"
+    );
+}
+
+#[test]
+fn acks_to_invalid_empty_segments_are_rate_limited() {
+    // Found by the property tests: two endpoints that each find the other's
+    // pure ACKs out of window would otherwise ACK each other forever.
+    let mut t = established();
+    t.take_output();
+    let far = IRS + 1u32 + 2_000_000u32; // beyond the receive window
+    let ack = Some(ISS + 1u32);
+    t.on_segment(&seg(far, ack, Flags::empty(), b""), now());
+    assert_eq!(
+        t.take_output().len(),
+        1,
+        "first invalid segment is answered"
+    );
+    t.on_segment(
+        &seg(far, ack, Flags::empty(), b""),
+        now() + Duration::from_millis(100),
+    );
+    assert!(t.take_output().is_empty(), "second within 500 ms is not");
+    // Data is always answered: it cannot be part of an ACK loop.
+    t.on_segment(
+        &seg(far, ack, Flags::empty(), b"x"),
+        now() + Duration::from_millis(200),
+    );
+    assert_eq!(t.take_output().len(), 1);
+    t.on_segment(
+        &seg(far, ack, Flags::empty(), b""),
+        now() + INVALID_ACK_INTERVAL,
+    );
+    assert_eq!(
+        t.take_output().len(),
+        1,
+        "answered again after the interval"
     );
 }
