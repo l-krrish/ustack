@@ -10,6 +10,9 @@
 //!   cargo run --release --example http_server -- --kernel 127.0.0.1:8081
 //!
 //! Routes: `/` (a greeting), `/bytes/N` (N bytes), `/stats` (stack counters).
+//! A request with a body (`curl --data-binary @file`) gets back the body's length
+//! and FNV-1a hash, to check uploads arrived intact.
+//! `USTACK_CC=reno|cubic|none` picks congestion control, `USTACK_IMPAIR` adds loss.
 //! Supports keep-alive, `Content-Length` request bodies and `HEAD`.
 
 use std::sync::Arc;
@@ -25,6 +28,8 @@ struct Request {
     method: String,
     path: String,
     keep_alive: bool,
+    /// Length and FNV-1a 64-bit hash of the request body, to verify uploads.
+    body: Option<(usize, u64)>,
 }
 
 /// Read one request (line + headers, skipping any body). `None` at clean EOF.
@@ -71,12 +76,33 @@ async fn read_request<R: AsyncRead + Unpin>(
             }
         }
     }
-    // Discard the body.
-    tokio::io::copy(&mut r.take(content_length as u64), &mut tokio::io::sink()).await?;
+    // Read the body, keeping only its length and FNV-1a hash.
+    let body = if content_length > 0 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut left = content_length;
+        let mut buf = vec![0u8; 64 * 1024];
+        while left > 0 {
+            let n = r.read(&mut buf[..left.min(64 * 1024)]).await?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "body truncated",
+                ));
+            }
+            for &b in &buf[..n] {
+                hash = (hash ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            left -= n;
+        }
+        Some((content_length, hash))
+    } else {
+        None
+    };
     Ok(Some(Request {
         method,
         path,
         keep_alive,
+        body,
     }))
 }
 
@@ -88,6 +114,13 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     let mut r = BufReader::new(r);
     while let Some(req) = read_request(&mut r).await? {
         let (status, body): (&str, Vec<u8>) = match req.path.as_str() {
+            _ if req.body.is_some() => {
+                let (len, hash) = req.body.unwrap();
+                (
+                    "200 OK",
+                    format!("received {len} bytes, fnv1a64={hash:016x}\n").into_bytes(),
+                )
+            }
             "/" => ("200 OK", b"Hello from ustack!\n".to_vec()),
             "/stats" => ("200 OK", stats().into_bytes()),
             p => match p
@@ -152,6 +185,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Config::from_cidr(&cidr, None)?,
         impairment,
     );
+    if let Ok(cc) = std::env::var("USTACK_CC") {
+        stack.set_congestion_control(cc.parse()?);
+    }
     let listener = TcpListener::bind(&stack, port)?;
     println!("HTTP on ustack at {} ({dev})", listener.local_addr());
 
