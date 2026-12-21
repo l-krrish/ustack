@@ -21,7 +21,7 @@ use ustack_wire::tcp::{Flags, SeqNum, TcpRepr};
 use crate::arp_cache::{ArpCache, Resolve};
 
 mod sockets;
-pub use sockets::{SocketHandle, TcpError};
+pub use sockets::{SocketHandle, TcpError, TcpEvents};
 
 /// Static configuration of the interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +84,7 @@ pub struct Stats {
     pub tx_unresolved: u64,
 }
 
+#[derive(Debug)]
 pub struct Interface {
     cfg: Config,
     arp: ArpCache,

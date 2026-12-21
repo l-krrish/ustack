@@ -141,6 +141,28 @@ fn full_lifecycle_handshake_bulk_transfer_and_close() {
 }
 
 #[test]
+fn events_report_touched_connections_and_ready_listeners() {
+    let mut net = Net::new();
+    net.b.tcp_listen(80, 8).unwrap();
+    let ha = net
+        .a
+        .tcp_connect(SocketAddrV4::new(B_IP, 80), net.now)
+        .unwrap();
+    net.pump();
+    let ev = net.b.tcp_take_events();
+    assert_eq!(ev.listeners, [80]);
+    assert_eq!(ev.conns.len(), 1);
+    assert!(net.b.tcp_take_events().is_empty(), "drained");
+    assert!(net.a.tcp_take_events().conns.contains(&ha));
+
+    let hb = net.b.tcp_accept(80).unwrap();
+    net.a.tcp_send(ha, b"hi", net.now).unwrap();
+    assert_eq!(net.a.tcp_send_queued(ha), Some(2));
+    net.pump();
+    assert_eq!(net.b.tcp_take_events().conns, [hb]);
+}
+
+#[test]
 fn simultaneous_open_both_sides_connect() {
     let mut net = Net::new();
     let ha = net

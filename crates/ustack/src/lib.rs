@@ -7,15 +7,23 @@
 //!   `poll_transmit()`, `poll_at()`
 //! * [`tcp`]: connection state machine (TCB)
 //! * [`impair`]: optional loss/delay/reordering in the driver (`USTACK_IMPAIR`)
-//! * `socket` (M4, TODO): async `TcpListener` / `TcpStream`
+//! * [`device`]: the `Device` trait (TAP, in-memory pair)
+//! * [`stack`] + [`socket`]: a running `Stack` with async `TcpListener` / `TcpStream`
 
 pub mod arp_cache;
+pub mod device;
 pub mod iface;
 pub mod impair;
+pub mod socket;
+pub mod stack;
 pub mod tap;
 pub mod tcp;
 
 pub use ustack_wire as wire;
+
+pub use device::{Device, MemDevice};
+pub use socket::{TcpListener, TcpStream};
+pub use stack::Stack;
 
 use std::io;
 use std::ops::ControlFlow;
@@ -97,7 +105,7 @@ pub async fn run_impaired(
     }
 }
 
-async fn sleep_until(deadline: Option<tokio::time::Instant>) {
+pub(crate) async fn sleep_until(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(d) => tokio::time::sleep_until(d).await,
         None => std::future::pending().await,

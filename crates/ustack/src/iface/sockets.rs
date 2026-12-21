@@ -82,6 +82,24 @@ pub(super) struct TcpTable {
     next_handle: u32,
     next_ephemeral: Option<u16>,
     isn: IsnGenerator,
+    /// Connections touched since the last `tcp_take_events` (may repeat).
+    changed: Vec<SocketHandle>,
+    /// Listeners whose accept queue grew since the last `tcp_take_events`.
+    accept_ready: Vec<u16>,
+}
+
+/// Which sockets may have become readable, writable, connected, closed or
+/// acceptable. The async layer wakes exactly the tasks waiting on these.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TcpEvents {
+    pub conns: Vec<SocketHandle>,
+    pub listeners: Vec<u16>,
+}
+
+impl TcpEvents {
+    pub fn is_empty(&self) -> bool {
+        self.conns.is_empty() && self.listeners.is_empty()
+    }
 }
 
 impl Interface {
@@ -237,6 +255,27 @@ impl Interface {
         self.tcp.conns.len()
     }
 
+    /// Why the connection closed, once it has.
+    pub fn tcp_close_reason(&self, h: SocketHandle) -> Option<CloseReason> {
+        self.tcp.conns.get(&h).and_then(|c| c.tcb.close_reason())
+    }
+
+    /// Bytes queued for sending that the peer has not acknowledged yet.
+    pub fn tcp_send_queued(&self, h: SocketHandle) -> Option<usize> {
+        self.tcp.conns.get(&h).map(|c| c.tcb.send_queued())
+    }
+
+    /// Sockets whose state may have changed since the last call (deduplicated).
+    pub fn tcp_take_events(&mut self) -> TcpEvents {
+        let mut conns = std::mem::take(&mut self.tcp.changed);
+        conns.sort_unstable();
+        conns.dedup();
+        let mut listeners = std::mem::take(&mut self.tcp.accept_ready);
+        listeners.sort_unstable();
+        listeners.dedup();
+        TcpEvents { conns, listeners }
+    }
+
     // ---- crate-internal: input, timers --------------------------------------
 
     /// Deliver a parsed segment. Returns `false` if nothing wants it, in
@@ -339,6 +378,7 @@ impl Interface {
         };
         let segments = c.tcb.take_output();
         let (local, remote, after) = (c.tcb.local(), c.tcb.remote(), c.tcb.state());
+        self.tcp.changed.push(h);
 
         let handshaking =
             |s: State| matches!(s, State::SynSent | State::SynReceived | State::Listen);
@@ -349,6 +389,7 @@ impl Interface {
                 && let Some(l) = self.tcp.listeners.get_mut(&port)
             {
                 l.queue.push_back(h);
+                self.tcp.accept_ready.push(port);
             }
         }
 
